@@ -4,6 +4,7 @@ public partial class MainWindow
 {
     sealed class ChatRun(AgentRunner agent, Action prepare)
     {
+        public readonly SemaphoreSlim Confirmations = new(1, 1);
         public readonly CancellationTokenSource Cancellation = new();
         public readonly ChatHistory.View History = agent.HistoryView;
         public readonly List<Action> Events = [];
@@ -13,8 +14,10 @@ public partial class MainWindow
         public bool DeltaUsesTools;
         public TaskCompletionSource? Activated;
         public FrameworkElement? Question, QuestionFocus;
+        public (Clarification Question, TaskCompletionSource<string> Reply)? VoiceQuestion;
         public TalkTaskStatus Voice { get; init; } = new();
         public ExtraTask? Extra { get; init; }
+        public AgentRunner Owner => Extra?.Owner ?? agent;
         public ConfirmRequest? VoicePermission;
         public bool VoicePermissionAnnounced;
         public bool LimitDeclined;
@@ -41,7 +44,8 @@ public partial class MainWindow
 
     AgentRunner CreateAgent(bool temporary = false)
     {
-        var agent = new AgentRunner(new ToolRegistry(_toolContext), new ChatStore(AppPaths.HistoryFolder, AppPaths.LogsFolder))
+        var context = _agent == null ? _toolContext : _toolContext.ForChat();
+        var agent = new AgentRunner(new ToolRegistry(context), new ChatStore(AppPaths.HistoryFolder, AppPaths.LogsFolder))
         {
             Api = _provider, Provider = _config.Provider, MaxTokens = _config.MaxTokens,
             AutoChatTitles = _config.AutoChatTitles,
@@ -54,7 +58,6 @@ public partial class MainWindow
                 _models.GetValueOrDefault(candidate)?.Chat == true &&
                 (_usage.RateOf(candidate) is not { } rate || CurrentModel() is not { } model || _usage.RateOf(model) is not { } current || rate <= current) ? candidate : null,
             LocalModel = () => _config.LocalModel,
-            SubagentEffort = id => EffortLevelsOf(id).FirstOrDefault(level => level is "minimal" or "low"),
         };
         agent.ConfirmAsync = request => Dispatcher.CheckAccess() ? ConfirmTaskAsync(agent, request)
             : Dispatcher.InvokeAsync(() => ConfirmTaskAsync(agent, request)).Task.Unwrap();
@@ -64,7 +67,11 @@ public partial class MainWindow
         {
             if (_runs.TryGetValue(agent, out var run))
             {
-                if (elapsed != null) run.Voice.Report = VoiceDetail(text, 700);
+                if (elapsed != null)
+                    run.Voice.Report = agent.History.Count > 0 && AgentRunner.MetaOf(agent.History[^1])?["local_command"] != null
+                        ? run.Voice.Finished.LastOrDefault()?.Reply(_talk?.SpokenLanguage ?? agent.ReplyLanguageFor()) ??
+                            Tr("Результат команды в чате.", "The command result is in chat.")
+                        : VoiceDetail(text, 700);
                 if (run.Computer is { } computer && VoiceDetail(text) is { } detail)
                     SetComputerProgress(run, computer.Draft == null ? Tr("Сообщение агента", "Agent message") : computer.Status,
                         detail, streaming: true);
@@ -146,7 +153,12 @@ public partial class MainWindow
             SetComputerPhase(agent, Tr("Думаю…", "Thinking…"));
             Publish(agent, ShowThinking);
         };
-        agent.SubagentChanged += update => Publish(agent, () => OnSubagentChanged(update));
+        agent.SubagentChanged += update =>
+        {
+            if (_runs.TryGetValue(agent, out var run) && (update.Started == null || update.Elapsed != null))
+                run.Voice.Workers[update.Id] = update.Elapsed == null ? null : !update.Failed;
+            Publish(agent, () => OnSubagentChanged(update));
+        };
         agent.ComputerUseStarted += call =>
         {
             if (!_runs.TryGetValue(agent, out var run)) return;
@@ -175,11 +187,9 @@ public partial class MainWindow
         agent.ChatTitleChanged += () => SyncChat(agent, touched: false);
         agent.ChatCreated += () =>
         {
-            if (_agent == agent)
-            {
-                _state.CurrentChat = Path.GetFileName(agent.ChatPath);
-                _state.Save();
-            }
+            if (_agent == agent) _state.CurrentChat = Path.GetFileName(agent.ChatPath);
+            _state.RememberChatFolder(agent);
+            _state.Save();
             SyncChat(agent, touched: true);
         };
         return agent;
@@ -189,23 +199,25 @@ public partial class MainWindow
     {
         if (!request.RequiresPrompt(_confirmationMode)) return true;
         var run = _runs[agent];
-        run.VoicePermission = request;
-        run.VoicePermissionAnnounced = false;
-        RefreshComputerProgress(run);
+        await run.Confirmations.WaitAsync(run.Cancellation.Token);
         try
         {
-            if (run.Extra == null) await WaitForActiveChatAsync(agent, run.Cancellation.Token);
+            run.VoicePermission = request;
+            run.VoicePermissionAnnounced = false;
+            RefreshComputerProgress(run);
+            await WaitForActiveChatAsync(run);
             return await ConfirmAsync(request, run.Cancellation.Token);
         }
         finally
         {
             run.VoicePermission = null;
+            run.Confirmations.Release();
             RefreshComputerProgress(run);
         }
     }
 
-    AgentRunner? RunningChat(string path) =>
-        _runs.Keys.FirstOrDefault(agent => agent.ChatPath is { } file && PathHelper.SamePath(path, file));
+    ChatRun? RunningChat(string path) =>
+        _runs.Values.FirstOrDefault(run => run.Owner.ChatPath is { } file && PathHelper.SamePath(path, file));
 
     void UpdateComputerUseOverlay(ChatRun? preferred = null)
     {
@@ -282,8 +294,11 @@ public partial class MainWindow
             _localPlaybackStop?.Cancel();
         }
         bool leavingTemporary = _agent.IsTemporary && _agent != agent;
-        var abandoned = leavingTemporary ? CurrentRun : null;
-        if (leavingTemporary) _talkTasks.Remove(_agent);
+        if (leavingTemporary)
+        {
+            _talkTasks.Remove(_agent);
+            foreach (var run in _runs.Values.Where(run => run.Owner == _agent).ToArray()) run.Cancellation.Cancel();
+        }
         if (!_agent.IsTemporary)
         {
             var previous = _agent.ChatPath ?? "";
@@ -293,7 +308,8 @@ public partial class MainWindow
             else _chatDrafts.Remove(previous);
         }
         _agent = agent;
-        abandoned?.Cancellation.Cancel();
+        _toolContext = agent.Context;
+        ShowWorkDir();
         if (leavingTemporary && VoiceShown) CancelVoice();
         var draft = agent.IsTemporary ? default : _chatDrafts.GetValueOrDefault(agent.ChatPath ?? "");
         ComposerDraft = draft.Text ?? "";
@@ -359,6 +375,7 @@ public partial class MainWindow
 
     void RestoreRunningChat()
     {
+        ResumeChatRequests();
         if (CurrentRun is not { } run) return;
         _suppressAnimation = true;
         try
@@ -373,22 +390,30 @@ public partial class MainWindow
         }
         finally { _suppressAnimation = false; }
         UpdateWorkStatus();
-        run.Activated?.TrySetResult();
-        run.Activated = null;
     }
 
-    async Task WaitForActiveChatAsync(AgentRunner agent, CancellationToken ct)
+    void ResumeChatRequests()
     {
+        foreach (var run in _runs.Values)
+            if (run.Owner == _agent && run.Activated is { } ready)
+            {
+                run.Activated = null;
+                ready.TrySetResult();
+            }
+    }
+
+    async Task WaitForActiveChatAsync(ChatRun run)
+    {
+        var ct = run.Cancellation.Token;
         while (true)
         {
             ct.ThrowIfCancellationRequested();
-            if (_agent == agent && ActiveChatWindow.IsVisible)
+            if (_agent == run.Owner && ActiveChatWindow.IsVisible)
             {
                 if (_chatOperation is not { IsCompleted: false } operation) return;
                 await operation.WaitAsync(ct);
                 continue;
             }
-            var run = _runs[agent];
             var ready = run.Activated ??= new(TaskCreationOptions.RunContinuationsAsynchronously);
             RenderChatList();
             await ready.Task.WaitAsync(ct);

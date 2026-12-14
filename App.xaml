@@ -76,6 +76,7 @@
         <FontFamily x:Key="MonoFont">Cascadia Mono, Consolas, Courier New</FontFamily>
 
         <Geometry x:Key="SharpMark">M6,2 V14 M10,2 V14 M2.6,6.5 L13.4,4.3 M2.6,11.7 L13.4,9.5</Geometry>
+        <Geometry x:Key="TerminalMark">M5,2.5 H11 Q13.5,2.5 13.5,5 V11 Q13.5,13.5 11,13.5 H5 Q2.5,13.5 2.5,11 V5 Q2.5,2.5 5,2.5 Z M5,6 L7,8 L5,10 M8,10.5 H11</Geometry>
 
         <!-- Menus and tooltips open at once, whatever the system animation setting says -->
         <PopupAnimation x:Key="{x:Static SystemParameters.MenuPopupAnimationKey}">None</PopupAnimation>

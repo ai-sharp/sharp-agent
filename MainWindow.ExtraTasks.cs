@@ -6,7 +6,7 @@ namespace SharpAgent;
 public partial class MainWindow
 {
     const int ExtraPageSize = 32;
-    sealed record ExtraEntry(string Text, string? Output = null, string? Log = null, bool Tool = false, bool Warning = false);
+    sealed record ExtraEntry(string Text, string? Output = null, string? Log = null, bool Tool = false, bool Warning = false, string? ToolName = null);
     sealed record ExtraArchive(ExtraEntry[] Entries, List<AgentRunner.PlanItem>? Plan);
     sealed record ExtraArchiveFile(string Path, long[] Offsets);
 
@@ -18,7 +18,7 @@ public partial class MainWindow
         public string Status = Tr("Думаю…", "Thinking…");
         public ObservableCollection<ExtraEntry>? Entries = [];
         public List<AgentRunner.PlanItem>? Plan;
-        public readonly Dictionary<string, int> Tools = [];
+        public readonly Dictionary<string, (int Start, int Count)> Tools = [];
         public CancellationTokenSource? Stop;
         public int? Comment;
         public ExtraArchiveFile? Archive;
@@ -237,7 +237,7 @@ public partial class MainWindow
         };
         agent.Notice += text => entries.Add(new(text));
         agent.Warning += text => entries.Add(new(VoiceDetail(text, 800) ?? Tr("Предупреждение", "Warning"), Warning: true));
-        using (var access = _toolContext.FileAccess.Begin())
+        using (var access = agent.Context.FileAccess.Begin())
             try
             {
                 await agent.RunAsync(input.TaskText ?? input.Text, input.Attachments, model, run.Cancellation.Token, useSelectedModel: true,
@@ -256,13 +256,17 @@ public partial class MainWindow
             finally
             {
                 if (voice.Failure is { } error) entries.Add(new(error, Warning: true));
-                foreach (int at in task.Tools.Values) entries[at] = entries[at] with { Output = Tr("Выполнение прервано.", "Interrupted"), Warning = true };
+                foreach (var (start, count) in task.Tools.Values)
+                    for (int at = start; at < start + count; at++)
+                        entries[at] = entries[at] with { Output = Tr("Выполнение прервано.", "Interrupted"), Warning = true };
                 task.Tools.Clear();
                 task.Stop = null;
                 Status(voice.Failure == null ? Tr("Выполнено", "Done") : Tr("Выполнение прервано", "Interrupted"));
                 FinishTalkTask(agent, voice, run.Cancellation.IsCancellationRequested);
                 run.Cancellation.Dispose();
                 _runs.Remove(agent);
+                RenderChatList();
+                ReleaseIdleWatchers();
                 if (!AnyRunning && _provider is ChatGptClient && !_chatGpt.PlanAllowed) ApplyProvider();
             }
         _ = ArchiveExtraTaskAsync(task, new([.. entries], task.Plan));
@@ -297,36 +301,61 @@ public partial class MainWindow
     void AddExtraTool(ExtraTask task, ObservableCollection<ExtraEntry> entries, ToolCallEvent call)
     {
         if (call.Name == "update_plan") return;
-        if (call.Name == "exec_command" && ArgumentOf(call.ArgumentsJson, "session_id") is { } session && task.Tools.Remove(session, out int pending))
+        if (call.Name == "exec_command" && ArgumentOf(call.ArgumentsJson, "session_id") is { } session && task.Tools.Remove(session, out var pending))
         {
             task.Tools[call.Id] = pending;
             return;
         }
-        task.Tools[call.Id] = entries.Count;
-        entries.Add(new(VoiceDetail(CommandText(call.ArgumentsJson), 260) ?? Describe(call.Name).Label, Tool: true));
+        var commands = call.Name == "exec_command" ? CommandLines(call.ArgumentsJson) : [];
+        task.Tools[call.Id] = (entries.Count, Math.Max(1, commands.Length));
+        if (commands.Length == 0)
+            entries.Add(new(call.Name == "exec_command" ? "" : Describe(call.Name).Label, Tool: true, ToolName: call.Name));
+        foreach (var command in commands) entries.Add(new(VisibleCommand(command), Tool: true, ToolName: call.Name));
     }
 
     void FinishExtraTool(ExtraTask task, ObservableCollection<ExtraEntry> entries, ToolResultEvent result)
     {
-        if (!task.Tools.Remove(result.Id, out int at)) return;
+        if (!task.Tools.Remove(result.Id, out var range)) return;
         if (result.Name == "exec_command" && ShellTools.Sessions.RunningId(result.Output) is { } session)
         {
-            task.Tools[session] = at;
+            task.Tools[session] = range;
             return;
         }
-        var title = entries[at].Text + (result.IsError ? Tr(" · ошибка", " · error")
-            : result.IsWarning ? Tr(" · предупреждение", " · warning") : Tr(" · выполнено", " · done"));
-        entries[at] = new(title, VoiceDetail(result.Output, 3_000) ?? Tr("Нет вывода.", "No output."),
-            result.Name is "exec_command" or "run_plugin" ? CommandLog.IdOf(result.Output) : null, true, result.IsError || result.IsWarning);
+        var parts = range.Count > 1 && !result.IsError ? CommandLog.BatchResults(result.Output, range.Count) : null;
+        for (int i = 0; i < range.Count; i++)
+        {
+            var output = parts?[i] ?? result.Output;
+            var entry = entries[range.Start + i];
+            entries[range.Start + i] = entry with
+            {
+                Text = result.Name == "exec_command" ? entry.Text : entry.Text + (result.IsError ? Tr(" · ошибка", " · error")
+                    : result.IsWarning ? Tr(" · предупреждение", " · warning") : Tr(" · выполнено", " · done")),
+                Output = VoiceDetail(output, 3_000) ?? Tr("Нет вывода.", "No output."),
+                Log = result.Name is "exec_command" or "run_plugin" ? CommandLog.IdOf(output) : null,
+                Warning = parts == null ? result.IsError || result.IsWarning : ToolRegistry.CommandFailed(output),
+            };
+        }
     }
 
     FrameworkElement RenderExtraEntry(ExtraEntry entry)
     {
         string color = entry.Warning ? "Warning" : entry.Tool ? "TextMuted" : "Text";
         if (!entry.Tool) return ChatText(entry.Text, color, Tr("Подробности задачи", "Task details"));
-        var label = new Shimmer { Text = entry.Text, TextWrapping = TextWrapping.Wrap, IsActive = entry.Output == null, Base = color };
-        if (entry.Output == null) return label;
-        var row = new Expander { Style = Theme.Style("ProgressSection"), Header = label };
+        bool command = entry.ToolName == "exec_command";
+        var label = new Shimmer
+        {
+            Text = command ? CommandCaption(entry.Text, entry.Output == null ? null : entry.Warning) : entry.Text,
+            TextTrimming = TextTrimming.CharacterEllipsis, IsActive = entry.Output == null, Base = command ? "TextMuted" : color,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        var header = new DockPanel
+        {
+            MinHeight = entry.Output == null ? 33 : 25, ToolTip = entry.Text,
+            Children = { ToolIcon(Describe(entry.ToolName ?? "").Glyph), label },
+        };
+        if (entry.Output == null) return header;
+        var row = new Expander { Style = Theme.Style("ProgressSection"), Header = header };
+        AutomationProperties.SetName(row, label.Text);
         row.Expanded += (_, _) =>
         {
             if (row.Content != null) return;

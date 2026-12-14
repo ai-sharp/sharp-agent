@@ -233,16 +233,34 @@ static partial class LocalProjectContext
             report.AppendLine(line);
             chars -= line.Length + 1;
         }
-        Add("Карта символов проекта. Читай нужные строки через exec_command (Get-Content) или доступное локальное чтение.");
+        Add("Карта проекта. Используй приведённый код, дочитывай только недостающие строки.");
+        var included = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var (path, symbol, _) in candidates)
         {
-            if (!ProjectSourceIndex.SafeSource(context, root, path, out var file)) continue;
+            if (included.Contains(path) || !ProjectSourceIndex.SafeSource(context, root, path, out var file)) continue;
             var source = index[path];
             if (source.Status != "ready" || source.Ticks != file.LastWriteTimeUtc.Ticks || source.Size != file.Length ||
                 source.Revision != PathHelper.Revision(file.FullName)) continue;
-            var signature = source.Roslyn ? symbol.Signature : symbol.Signature.Split(["{", "=>"], 2, StringSplitOptions.None)[0].TrimEnd();
-            Add($"{path}:{symbol.Start}–{symbol.End} — {Clip(signature, 190)}");
+            if (source.Size is > 0 and <= 1600 && source.Size + path.Length + 50 < chars &&
+                Regex.IsMatch(task, $@"(?<![\w./\\-]){Regex.Escape(path)}(?![\w-])", RegexOptions.IgnoreCase) &&
+                SmallSource(file, source.Revision) is { } text)
+            {
+                Add($"Полный файл {path}\n{text}");
+                included.Add(path);
+            }
+            else
+            {
+                var signature = source.Roslyn ? symbol.Signature : symbol.Signature.Split(["{", "=>"], 2, StringSplitOptions.None)[0].TrimEnd();
+                Add($"{path}:{symbol.Start}–{symbol.End} — {Clip(signature, 190)}");
+            }
             foreach (var diagnostic in source.Syntax.Diagnostics.Take(2)) Add($"Ошибка синтаксиса {path}: {Clip(diagnostic, 240)}");
+        }
+        string? SmallSource(FileInfo file, long revision)
+        {
+            context.GuardAppFiles(file.FullName);
+            if (revision == 0 || context.Snapshots.Read(file.FullName) is not { Text: var text } ||
+                revision != PathHelper.Revision(file.FullName) || Regex.IsMatch(text, @"(?i)secret|token|password|api[_-]?key|private key|authorization")) return null;
+            return LocalResearchEngine.Redact(text);
         }
         foreach (var (path, source) in index)
         {

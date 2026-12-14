@@ -7,10 +7,11 @@ sealed class TalkAudio(SherpaOnnx.VoiceActivityDetector vad, Action speechStarte
     long _written, _previousEnd;
     long _lastSpeech = Environment.TickCount64;
     long _speechStartedAt;
-    bool _speaking, _awaitingInterruption;
+    bool _awaitingInterruption;
     Playback? _playback;
 
-    internal bool IsQuiet => Environment.TickCount64 - Volatile.Read(ref _lastSpeech) >= 1200;
+    internal volatile bool Speaking;
+    internal bool IsQuiet => !Speaking && Environment.TickCount64 - Volatile.Read(ref _lastSpeech) >= 650;
 
     sealed record Playback(float[] Samples, long Started, long Stopped = long.MaxValue);
 
@@ -42,23 +43,23 @@ sealed class TalkAudio(SherpaOnnx.VoiceActivityDetector vad, Action speechStarte
             RemoveEcho(samples, playback.Samples, (int)((now - playback.Started) * Rate / 1000) - samples.Length);
         foreach (var sample in samples) _recent[_written++ % _recent.Length] = sample;
         vad.AcceptWaveform(samples);
-        bool speaking = vad.IsSpeechDetected();
-        if (speaking)
+        bool wasSpeaking = Speaking;
+        Speaking = vad.IsSpeechDetected();
+        if (Speaking)
         {
-            if (!_speaking)
+            if (!wasSpeaking)
             {
                 _speechStartedAt = now;
                 _awaitingInterruption = echoWindow;
                 if (!echoWindow) speechStarted();
             }
-            else if (_awaitingInterruption && now - _speechStartedAt >= 300)
+            else if (_awaitingInterruption && now - _speechStartedAt >= 180)
             {
                 _awaitingInterruption = false;
                 speechStarted();
             }
             if (!_awaitingInterruption) Volatile.Write(ref _lastSpeech, now);
         }
-        _speaking = speaking;
         while (!vad.IsEmpty())
         {
             var segment = vad.Front();
@@ -67,9 +68,17 @@ sealed class TalkAudio(SherpaOnnx.VoiceActivityDetector vad, Action speechStarte
             long start = Math.Max(Math.Max(_previousEnd, _written - _recent.Length), segmentStart - Rate / 3);
             long end = Math.Min(_written, segmentStart + segment.Samples.Length);
             if (end <= start) continue;
-            if (_awaitingInterruption) { _previousEnd = end; continue; }
+            if (_awaitingInterruption)
+            {
+                _previousEnd = end;
+                _awaitingInterruption = false;
+                continue;
+            }
             var phrase = new float[end - start];
-            for (int i = 0; i < phrase.Length; i++) phrase[i] = _recent[(start + i) % _recent.Length];
+            int offset = (int)(start % _recent.Length);
+            int first = Math.Min(phrase.Length, _recent.Length - offset);
+            _recent.AsSpan(offset, first).CopyTo(phrase);
+            _recent.AsSpan(0, phrase.Length - first).CopyTo(phrase.AsSpan(first));
             _previousEnd = end;
             phraseReady(phrase);
         }

@@ -4,7 +4,7 @@ partial class AgentRunner
 {
     internal LocalActionRouter.DiagnosticIntent? PendingDiagnosis => CanContinue ? CurrentDiagnosis() : null;
 
-    LocalActionRouter.DiagnosticIntent? CurrentDiagnosis() => !delegated && LastUser() is { } user && Attachment.ListFrom(user).Count == 0 &&
+    LocalActionRouter.DiagnosticIntent? CurrentDiagnosis() => WorkMode && !delegated && LastUser() is { } user && Attachment.ListFrom(user).Count == 0 &&
         ExtractText(user["content"]) is { } task ? LocalActionRouter.Diagnosis(task) : null;
 
     async Task<bool> DiagnoseAsync(LocalActionRouter.DiagnosticIntent intent, CancellationToken ct)

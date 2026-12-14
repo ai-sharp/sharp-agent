@@ -13,9 +13,8 @@ public partial class MainWindow
         StackPanel? _empty;
         public StackPanel Empty => _empty ??= new() { Margin = new(0, 48, 0, 0), Children = { EmptyGlyph(Glyphs.Plugin), Placeholder } };
         public readonly StackPanel Activity = new();
-        public readonly Dictionary<string, Shimmer> Tools = new();
+        public readonly Dictionary<string, (Shimmer Label, ProgressSection Group)> Tools = new();
         public TextBlock? Commentary;
-        public ProgressSection? Searches, WebSearches, Computer;
     }
 
     readonly Dictionary<string, SubagentRow> _subagentRows = new();
@@ -48,41 +47,30 @@ public partial class MainWindow
         }
         if (newTool && update.Action is { } call)
         {
-            var description = Describe(call.Name, call.ArgumentsJson);
-            var label = call.Name == LocalResearchEngine.Name ? description.Label : Activity(call.Name, call.ArgumentsJson).Trim();
-            var text = new Shimmer { Text = label, TextWrapping = TextWrapping.Wrap, IsActive = true };
-            if (call.Name is "search_text" or WebResearch.Name)
+            var (glyph, label) = Describe(call.Name, call.ArgumentsJson);
+            var command = call.Name == "exec_command" ? CommandText(call.ArgumentsJson) : null;
+            var subject = DescribeToolSubject(call.Name, call.ArgumentsJson, command);
+            var title = ActionTitle(call.Name, label, subject);
+            var text = new Shimmer { Text = title, TextTrimming = TextTrimming.CharacterEllipsis, IsActive = true, VerticalAlignment = VerticalAlignment.Center };
+            var item = new DockPanel
             {
-                if (call.Name == "search_text") text.Text = OneLine(ArgumentOf(call.ArgumentsJson, "query"));
-                text.Margin = new(0, 3, 0, 3);
-                ref var searches = ref (call.Name == WebResearch.Name ? ref row.WebSearches : ref row.Searches);
-                ProgressSection.AddGroupedTool(ref searches, row.Activity, text, call.Name);
-            }
-            else
-            {
-                var item = new DockPanel
-                {
-                    Margin = new(0, 6, 0, 7),
-                    Children = { GlyphText(description.Glyph, 16, "TextMuted", new(0, 2, 10, 0), false), text },
-                };
-                if (ComputerTools.IsControl(call.Name))
-                    ProgressSection.AddGroupedTool(ref row.Computer, row.Activity, item, call.Name);
-                else row.Activity.Children.Add(item);
-            }
-            row.Tools.Add(call.Id, text);
+                MinHeight = 33, Children = { ToolIcon(glyph), text },
+            };
+            row.Tools.Add(call.Id, (text, ProgressSection.AddGroupedTool(row.Activity, item, glyph, title)));
         }
         if (update.CompletedAction is { } done && row.Tools.Remove(done.Id, out var tool))
         {
             bool failed = done.IsError || done.IsWarning;
-            tool.Text = (done.Name is "search_text" or LocalResearchEngine.Name ? tool.Text : Describe(done.Name).Label) + (failed ? " · ошибка" : " · выполнено");
-            tool.IsActive = false;
-            tool.Base = failed ? "Warning" : "TextMuted";
-            if (done.Name == WebResearch.Name && done.IsError) row.WebSearches?.ShowError(Tr("Поиск не выполнен", "Search failed"));
+            tool.Group.FinishTool(failed);
+            tool.Label.Text += failed ? Tr(" · ошибка", " · failed") : Tr(" · выполнено", " · completed");
+            tool.Label.IsActive = false;
+            tool.Label.Base = failed ? "Warning" : "TextMuted";
         }
         if (update.Failed && update.Elapsed != null)
         {
-            foreach (var pending in row.Tools.Values)
+            foreach (var (pending, group) in row.Tools.Values)
             {
+                group.FinishTool(true);
                 pending.Text = Tr("Остановлено · ", "Stopped · ") + pending.Text;
                 pending.IsActive = false;
                 pending.Base = "Warning";

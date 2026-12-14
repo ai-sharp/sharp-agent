@@ -136,7 +136,6 @@ static class FinalLocalChecks
         using var provider = new IncompleteProvider();
         var agent = new AgentRunner(tools, new ChatStore(Path.Combine(root, "contract-history"), root))
             { Api = provider, IsTemporary = true, RussianLanguage = true };
-        await agent.SetWorkModeAsync(false);
         await agent.RunAsync("Проверь обязательный файл.", [], "fixture", default);
         var finish = agent.History.Last()["content"]?.ToString() ?? "";
         Require(provider.Calls == 3 && finish.Contains("не подтверждено") && finish.Contains("failed") && !finish.Contains("SUCCESS"),

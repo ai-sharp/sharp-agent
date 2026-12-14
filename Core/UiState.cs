@@ -63,11 +63,39 @@ public sealed class UiState
     public double? SidebarWidth { get; set; }
     public double? SubagentsWidth { get; set; }
     public string? CurrentChat { get; set; }
+    public Dictionary<string, string>? ChatFolders { get; set; }
     public string? Draft { get; set; }
     public UsageCache? Usage { get; set; }
     public string? LimitOverrideDay { get; set; }
     public Guid? SubscriptionDeviceId { get; set; }
     public Dictionary<AgentProvider, ModelCatalogCache>? ModelCatalogs { get; set; }
+
+    internal void RememberChatFolder(AgentRunner agent)
+    {
+        if (!agent.WorkMode || agent.ChatPath == null) return;
+        var folder = agent.Context.WorkingDirectory;
+        (ChatFolders ??= [])[Path.GetFileName(agent.ChatPath)] =
+            PathHelper.IsInside(folder, AppPaths.AppFolder) ? Path.GetRelativePath(AppPaths.AppFolder, folder) : folder;
+    }
+
+    internal bool RestoreChatFolder(AgentRunner agent)
+    {
+        if (!agent.WorkMode || agent.ChatPath == null) return true;
+        if (ChatFolders?.GetValueOrDefault(Path.GetFileName(agent.ChatPath)) is not { Length: > 0 } saved)
+        {
+            RememberChatFolder(agent);
+            return true;
+        }
+        var context = agent.Context;
+        try
+        {
+            var folder = AppPaths.Relocate(Path.GetFullPath(saved, AppPaths.AppFolder));
+            if (!context.WithinSandbox(folder) || context.IsSecretPath(PathHelper.FinalPath(folder))) return false;
+            context.WorkingDirectory = folder;
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or ArgumentException or NotSupportedException or UnauthorizedAccessException) { return false; }
+    }
 
     public static UiState Load()
     {

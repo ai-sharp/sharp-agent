@@ -4,7 +4,10 @@ sealed class AgentProgressManager
 {
     internal sealed record Operation(string Id, string Name, string Executor, string State, DateTimeOffset Started, DateTimeOffset? Ended = null,
         int Step = 0, string? Parent = null, string? Model = null, UsageInfo? Usage = null, int EstimatedInput = 0, int Images = 0,
-        int Retries = 0, string? Error = null, RequestInput? Input = null);
+        int Retries = 0, string? Error = null, RequestInput? Input = null, long? FirstOutputMs = null)
+    {
+        internal long Attempts => Math.Max(Retries + 1, Usage?.Requests ?? 0);
+    }
     internal sealed record Run(string Id, string? Chat, string Provider, string State, DateTimeOffset Started, DateTimeOffset Ended,
         int Retries, Dictionary<string, UsageInfo> Usage, Operation[] Operations);
 
@@ -47,11 +50,11 @@ sealed class AgentProgressManager
             if (_operations.TryGetValue(id, out var value)) _operations[id] = value with { State = state, Ended = DateTimeOffset.UtcNow };
     }
 
-    internal void ModelResult(string id, string state, UsageInfo? usage, string? error = null)
+    internal void ModelResult(string id, string state, UsageInfo? usage, string? error = null, long? firstOutputMs = null)
     {
         lock (_gate)
             if (_operations.TryGetValue(id, out var operation))
-                _operations[id] = operation with { Usage = usage, Error = error, State = state, Ended = DateTimeOffset.UtcNow };
+                _operations[id] = operation with { Usage = usage, Error = error, State = state, Ended = DateTimeOffset.UtcNow, FirstOutputMs = firstOutputMs };
     }
 
     internal void Retry(string id)

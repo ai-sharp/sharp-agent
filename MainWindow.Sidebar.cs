@@ -289,8 +289,8 @@ public partial class MainWindow
     Grid ChatRow(ChatSummary chat)
     {
         bool current = IsCurrent(chat.Path);
-        var running = RunningChat(chat.Path) is { } runner ? _runs[runner] : null;
-        bool waiting = running is { Activated: not null } or { Question: not null };
+        var running = RunningChat(chat.Path);
+        bool waiting = running != null && _runs.Values.Any(run => run.Owner == running.Owner && (run.Activated != null || run.Question != null));
         var status = running == null ? "" : waiting ? Tr(", ждёт ответа", ", waiting for input") : Tr(", агент работает", ", agent running");
         var title = new TextBlock { Text = chat.Title, TextTrimming = TextTrimming.CharacterEllipsis };
         object content = title;
@@ -362,11 +362,20 @@ public partial class MainWindow
 
     async Task OpenChatAsync(string path)
     {
-        var running = RunningChat(path);
+        var running = RunningChat(path)?.Owner;
         var agent = running ?? CreateAgent();
         try
         {
-            if (running == null) await agent.OpenAsync(path);
+            if (running == null)
+            {
+                await agent.OpenAsync(path);
+                if (!_state.RestoreChatFolder(agent))
+                {
+                    agent.Context.WorkingDirectory = AppPaths.DefaultWorkspace;
+                    ShowToast(Tr("Сохранённая папка чата недоступна. Выбрана стандартная рабочая папка.",
+                        "This chat's saved folder is unavailable. The default workspace is selected."), ToastKind.Warning);
+                }
+            }
             HideBanner("chat");
         }
         catch (Exception ex)
@@ -417,6 +426,7 @@ public partial class MainWindow
         _chats.RemoveAll(c => PathHelper.SamePath(c.Path, chat.Path));
         _chatErrors.Remove(chat.Path);
         _chatDrafts.Remove(chat.Path);
+        if (_state.ChatFolders?.Remove(Path.GetFileName(chat.Path)) == true) _state.Save();
         if (IsCurrent(chat.Path))
         {
             ComposerDraft = "";
@@ -472,7 +482,7 @@ public partial class MainWindow
     {
         try
         {
-            if ((IsCurrent(chat.Path) ? _agent : RunningChat(chat.Path)) is { } agent) await agent.RenameAsync(title);
+            if ((IsCurrent(chat.Path) ? _agent : RunningChat(chat.Path)?.Owner) is { } agent) await agent.RenameAsync(title);
             else await Task.Run(() => _agent.Store.Rename(chat.Path, title));
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)

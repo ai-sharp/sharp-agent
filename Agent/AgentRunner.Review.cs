@@ -39,13 +39,15 @@ partial class AgentRunner
     async Task<(string? Review, string? Verification, string? Incomplete)> ReviewAsync(ContextRun context, CancellationToken ct)
     {
         int start = _history.LastIndex(ChatJournal.Flags.User);
-        if (delegated || start < 0) return (null, null, null);
+        if (!WorkMode || delegated || start < 0) return (null, null, null);
         if (tools.PendingCommandOutput != null)
             return ContinueReview(PromptText("Команда ещё выполняется. Получи её итог по session_id.",
                 "A command is still running. Poll its session_id before completing the task."), null, _history.LastIndex(ChatJournal.Flags.Tool));
-        int lastChange = -1, lastCheck = -1;
+        int lastChange = -1, lastCheck = -1, lastTest = -1, lastRecovery = -1;
+        var task = ExtractText(LastUser()?["content"]) ?? "";
         var changed = new List<string>();
         var failed = new Dictionary<string, ToolCallEvent>();
+        var failures = new Dictionary<string, int>();
         var actions = CurrentActions().ToArray();
         var checks = actions.Where(action => action.Call.Name == LocalContractEngine.Name).SelectMany(action =>
         {
@@ -60,24 +62,34 @@ partial class AgentRunner
             if (sourceChanges.Length > 0)
             {
                 lastChange = at;
+                failed.Clear();
                 foreach (var path in sourceChanges)
                     if (!changed.Contains(path, StringComparer.OrdinalIgnoreCase)) changed.Add(path);
             }
-            else if (call.Name == "exec_command" && VerificationCommand(call) || ComputerTools.IsControl(call.Name) && Str(ArgsOf(call)?["action"]) == "launch")
+            else if (call.Name == "exec_command" && (VerificationCommand(call) ||
+                task.Contains("dotnet run", StringComparison.OrdinalIgnoreCase) &&
+                Regex.IsMatch(Str(ArgsOf(call)?["command"]) ?? "", @"(?i)^\s*dotnet\s+run\b[^\r\n;|&]*$")) ||
+                ComputerTools.IsControl(call.Name) && Str(ArgsOf(call)?["action"]) == "launch")
             {
                 lastCheck = at;
                 var key = call.Name == "exec_command" ? Str(ArgsOf(call)?["command"])!.Trim() : call.ArgumentsJson;
+                if (call.Name == "exec_command" && ProjectVerification.Tests(key)) lastTest = at;
                 var output = Str(result["content"]) ?? "";
-                if (ToolRegistry.IsErrorOutput(output) || ToolRegistry.CommandFailed(output)) failed[key] = call;
+                if (call.Name == "exec_command" && CommandLog.ResultOf(output) is { } exit)
+                {
+                    var identity = CallKey(call);
+                    if (exit != "код 0") failures[identity] = at;
+                    else if (failures.TryGetValue(identity, out var before) && before < lastChange) lastRecovery = at;
+                }
+                if (MetaOf(result)?["command_restricted"] != null || ToolRegistry.IsErrorOutput(output) || ToolRegistry.CommandFailed(output)) failed[key] = call;
                 else foreach (var covered in failed.Keys.Where(earlier => Covers(key, earlier)).ToList()) failed.Remove(covered);
             }
         }
         var notes = new List<string>();
         string? verification = null;
-        if (WorkMode && CurrentPlan() is { } plan && plan.Where(item => !item.Done).Select(item => item.Step).ToList() is { Count: > 0 } open)
+        if (CurrentPlan() is { } plan && plan.Where(item => !item.Done).Select(item => item.Step).ToList() is { Count: > 0 } open)
             notes.Add(PromptText("В плане остались невыполненные пункты: ", "The plan has unfinished steps: ") + string.Join("; ", open) +
                       PromptText(". Выполни их или обнови план, если они не нужны.", ". Complete them or update the plan if they are unnecessary."));
-        var task = ExtractText(LastUser()?["content"]) ?? "";
         bool needsBrowserScreenshots = !ToolDefinitionSelection.BrowserProhibited(task) &&
             (ToolDefinitionSelection.BrowserScreenshotDocument(task) || actions.Any(action =>
                 action.Call.Name == "enable_tools" && Str(ArgsOf(action.Call)?["group"]) == "browser_capture"));
@@ -94,54 +106,46 @@ partial class AgentRunner
                 : PromptText(" Подключи browser_capture при необходимости, выполни работу на указанных сайтах и сохрани снимки через computer с window=\"browser\". Используй снимки в результате, как просил пользователь. Если это не удалось, укажи точную причину.",
                     "Enable browser_capture if needed, complete the requested work on the sites, and save screenshots with computer and window=\"browser\". Use the screenshots in the deliverable as requested. If blocked, report the exact cause.")));
         }
-        bool automatic = WorkMode && tools.Context.SandboxRoot == null &&
-            !Regex.IsMatch(task, @"(?i)(?:\bбез (?:сборки|тестов|проверок)|\bне (?:запускай|выполняй|проверяй|собирай)|\bdo not (?:run|build|test)|\bno tests)\b");
-        if (WorkMode && Regex.IsMatch(task, @"(?i)(?:запусти|выполни|прогони)\s+(?:(?:unit|авто|модульные)\s*)?тест[ыа]|\brun\s+(?:the\s+)?(?:unit\s+)?tests\b") &&
+        bool skipChecks = Regex.IsMatch(task, @"(?i)\b(?:без\s+(?:сборки|тестов|проверок)|не\s+(?:запускай|выполняй|проверяй|собирай|прогоняй)|(?:do\s+not|don['’]t|never)\s+(?:run|build|test)|no\s+tests)\b");
+        bool automatic = !skipChecks && tools.Context.SandboxRoot == null;
+        if (!skipChecks && Regex.IsMatch(task, @"(?i)(?:запусти|выполни|прогони)\s+(?:(?:unit|авто|модульные)\s*)?тест[ыа]|\brun\s+(?:the\s+)?(?:unit\s+)?tests\b") &&
             !checks.Any(check => check.Kind == "unit_tests")) checks = [.. checks, new("unit_tests", "", "", "", false)];
-        bool missingTest = !actions.Any(action => action.At > lastChange && action.Call.Name == "exec_command" &&
-            Str(ArgsOf(action.Call)?["command"]) is { } command && ProjectVerification.Tests(command));
-        if (automatic && lastChange >= 0 && (lastCheck < lastChange || missingTest))
+        if (failed.Count > 0)
+            notes.Add(PromptText("Остались ошибки проверки: ", "Verification failures remain: ") +
+                      string.Join(", ", failed.Values.TakeLast(4).Select(call => HistoryCompressor.Describe(call.Name, call.ArgumentsJson))) +
+                      PromptText(". Исправь причину и проверь снова либо объясни, что помешало.", ". Fix the cause and check again, or explain what blocked verification."));
+        else if (automatic && context.LastVerifiedChange != lastChange)
         {
-            if (lastChange > context.LastVerifiedChange &&
-                changed.LastOrDefault() is { } changedPath && ApplicableRecipe(changedPath, testsOnly: lastCheck > lastChange) is { } recipe)
+            bool Missing(string kind) => checks.Any(check => check.Kind == kind && ContractEvidence(check, actions) == null);
+            bool checkChanges = lastChange > lastTest && lastChange > lastRecovery;
+            bool needsBuild = Missing("build");
+            bool testsOnly = !needsBuild && (!checkChanges || lastCheck > lastChange);
+            if ((checkChanges || needsBuild || Missing("unit_tests")) && ApplicableRecipe(changed.LastOrDefault(), testsOnly) is { } recipe)
             {
                 context.LastVerifiedChange = lastChange;
                 var outcome = await VerifyAsync(recipe, ct);
                 verification = Clip(outcome.Report, 3000);
+                if (checks.Length > 0) actions = CurrentActions().ToArray();
                 if (!outcome.Success)
                     notes.Add(PromptText("Локальная проверка завершилась без успеха. Учти результат и исправь причину, если она относится к задаче:\n",
                         "Local verification did not pass. Consider the result and fix causes relevant to the task:\n") + verification);
             }
-            else if (context.LastVerifiedChange < lastChange)
+            else if (checkChanges)
                 notes.Add(PromptText("После последних изменений кода не было проверки: ", "The latest code changes were not verified: ") +
                     string.Join(", ", changed.TakeLast(6).Select(Path.GetFileName)) +
                     PromptText(". Проверь изменения или укажи причину.", ". Verify the changes or explain why verification was unavailable."));
         }
-        else if (WorkMode && lastCheck > lastChange && failed.Count > 0)
-            notes.Add(PromptText("Остались ошибки проверки: ", "Verification failures remain: ") +
-                      string.Join(", ", failed.Values.TakeLast(4).Select(call => HistoryCompressor.Describe(call.Name, call.ArgumentsJson))) +
-                      PromptText(". Исправь причину и проверь снова либо объясни, что помешало.", ". Fix the cause and check again, or explain what blocked verification."));
         string? incomplete = null;
         if (checks.Length > 0)
         {
-            var latest = CurrentActions().ToArray();
-            if (automatic && context.LastContractVerification != lastChange &&
-                checks.Any(check => check.Kind is "build" or "unit_tests" && ContractEvidence(check, latest) == null) &&
-                ApplicableRecipe(changed.LastOrDefault(), testsOnly: checks.All(check => check.Kind != "build")) is { } project)
-            {
-                context.LastContractVerification = lastChange;
-                var outcome = await VerifyAsync(project, ct);
-                verification = Clip(outcome.Report, 3000);
-                latest = CurrentActions().ToArray();
-            }
             foreach (var check in checks.Where(check => check.Kind == "ui_tests" && !check.Optional && check.Key.Length > 0).Take(3))
-                if (automatic && ContractEvidence(check, latest) == null)
+                if (automatic && ContractEvidence(check, actions) == null)
                 {
                     await RunLocalToolAsync(LocalTestTools.Name, new() { ["action"] = "run", ["id"] = check.Key }, ct);
-                    latest = CurrentActions().ToArray();
+                    actions = CurrentActions().ToArray();
                 }
             var results = await Task.Run(() => LocalContractEngine.Assess(checks, tools.Context, ct,
-                check => ContractEvidence(check, latest)), ct);
+                check => ContractEvidence(check, actions)), ct);
             var report = LocalContractEngine.Report(results);
             verification = verification == null ? report : verification + "\n\n" + report;
             if (results.Any(LocalContractEngine.Unmet))
@@ -156,7 +160,7 @@ partial class AgentRunner
 
         (string? Review, string? Verification, string? Incomplete) ContinueReview(string notes, string? verification, int revision, bool contract = false)
         {
-            if (context.LastReview == (revision, notes))
+            if (context.LastReview is { } previous && previous.Revision == revision && (previous.Notes == notes || ReviewOf(_history[^1]) != null))
                 return (null, verification, (contract
                     ? PromptText("Выполнение задачи не подтверждено.\n\n", "Task completion could not be verified.\n\n")
                     : PromptText("Задача не завершена.\n\n", "The task is incomplete.\n\n")) + notes);

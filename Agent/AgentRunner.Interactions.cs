@@ -15,12 +15,12 @@ public sealed record SubagentUpdate(string Id, string Title, string Status, Date
 partial class AgentRunner
 {
     const int SubagentOutputTokens = 1_200, SubagentReasoningTokens = 4_000, SubagentAttachmentLimit = 3, MaxSubagentTasks = 4;
-    const string SubagentName = @"(?:субагент\w*|subagents?)\b";
+    const string SubagentName = @"(?:с[уа]б[ -]?агент\w*|sub[ -]?agents?)\b";
     static readonly Regex SubagentsProhibited = new(@"\b(?:(?:без|without|no)\s+(?:(?:использования|привлечения|using)\s+)?" +
-        @"|(?:не\s+(?:(?:нужно|надо)\s+)?(?:использ\w*|запуск\w*|подключ\w*|привлек\w*|вызыв\w*)|(?:do not|don't|never)\s+(?:use|launch|spawn))\s+" +
-        @"|(?:не\s+делегиру\w*|(?:do not|don't|never)\s+delegate)\s+[^.!?\r\n]{0,64}?\s*)(?:(?:any|a|никаких)\s+)?" + SubagentName, RegexOptions.IgnoreCase);
+        @"|(?:не\s+(?:(?:нужно|надо)\s+)?(?:использ|запуск|запуст|подключ|привлек|выз|делегир|переда|поруч|попрос|отда|да[йв]|постав)\w*" +
+        @"|(?:do not|don['’]t|never)\s+(?:use|launch|spawn|delegate|ask|send))\s+[^.!?\r\n]{0,64}?\s*)(?:(?:any|a|никаких)\s+)?" + SubagentName, RegexOptions.IgnoreCase);
     static readonly Regex SubagentsRequested = new(@"\b(?:(?:используй|запусти|подключи|привлеки|вызови|use|launch|spawn|have)\s+" +
-        @"(?:(?:a|an|one|two|двух|трёх|трех|\d+)\s+)?|(?:с помощью|with the help of)\s+|(?:поручи|делегируй|delegate)\s+[^.!?\r\n]{0,64}?\s*)" + SubagentName, RegexOptions.IgnoreCase);
+        @"(?:(?:a|an|one|two|the|двух|трёх|трех|\d+)\s+)?|(?:с помощью|with the help of)\s+|(?:поручи|попроси|передай|отдай|дай|поставь|делегируй|delegate|ask|send)\s+[^.!?\r\n]{0,64}?\s*)" + SubagentName, RegexOptions.IgnoreCase);
     static readonly JsonNode AskDefinition = JsonNode.Parse("""{"type":"function","function":{"name":"ask_user","description":"Уточнить существенную неоднозначность прямо у пользователя и дождаться ответа.","parameters":{"type":"object","properties":{"question":{"type":"string"},"choices":{"type":"array","items":{"type":"string"},"minItems":2,"maxItems":5}},"required":["question","choices"]}}}""")!;
 
     static readonly JsonNode DelegateDefinition = JsonNode.Parse("""
@@ -30,10 +30,19 @@ partial class AgentRunner
     public bool UseSubagents { get; set; }
     public bool FastMode { get; set; }
     int SubagentTaskLimit => FastMode ? MaxSubagentTasks : 2;
-    public Func<string, string?>? SubagentEffort { get; set; }
     public Func<Clarification, CancellationToken, Task<string>>? ClarifyAsync { get; set; }
     public event Action<SubagentUpdate>? SubagentChanged;
     internal event Action<ToolCallEvent>? ComputerUseStarted;
+
+    bool CanRunTogether(ToolCallEvent call)
+    {
+        if (ToolRegistry.IsReadOnly(call.Name)) return true;
+        if (!WorkMode || call.Name != "exec_command" || tools.Context.SandboxRoot != null || tools.PendingCommandOutput != null ||
+            ArgsOf(call) is not { } args || tools.ExternalPaths(call.Name, args).Length != 0) return false;
+        var shell = new ToolArgs(args);
+        return shell.Optional("command") != null && shell.Array("commands").Count == 0 && shell.Int("yield_ms", 0) <= 0 &&
+            (ShellTools.FileInspectionOf(shell) != null || ShellTools.GitInspectionOf(shell) != null);
+    }
 
     JsonArray Definitions()
     {
@@ -42,19 +51,25 @@ partial class AgentRunner
         var user = LastUser();
         var request = ExtractText(user?["content"]) ?? "";
         var attachments = user == null ? [] : Attachment.ListFrom(user);
-        bool simple = !WorkMode && user != null && attachments.Count == 0 &&
-            AdaptiveModelRouter.IsSimple(request);
-        var initial = !readOnly && !simple ? ToolDefinitionSelection.Initial(request, attachments.Any(attachment => attachment.IsWord)) : null;
-        bool plugins = !simple && AvailablePlugins().Count > 0;
+        if (!WorkMode)
+        {
+            _toolCatalog = null;
+            var chat = _scopedDefinitions = tools.ChatDefinitions(attachments.Any(a => a.Kind != AttachmentKind.Image),
+                !AdaptiveModelRouter.IsSimple(request));
+            if (ClarifyAsync != null) chat.Add(AskDefinition.DeepClone());
+            return chat;
+        }
+        var initial = !readOnly ? ToolDefinitionSelection.Initial(request, attachments.Any(attachment => attachment.IsWord)) : null;
+        bool plugins = AvailablePlugins().Count > 0;
         bool canEnableBrowser = !readOnly && tools.Context.ReadBrowser != null && !ToolDefinitionSelection.BrowserProhibited(request);
         var catalog = _toolCatalog = tools.Definitions.OfType<JsonObject>()
-            .Where(tool => !simple && (Str(tool["function"]?["name"]) switch
+            .Where(tool => Str(tool["function"]?["name"]) switch
         {
             "use_plugin" or "run_plugin" => !readOnly && plugins,
             BrowserTools.Name => canEnableBrowser,
             { } name => !readOnly || ToolRegistry.IsReadOnly(name),
             null => false,
-        })).ToDictionary(tool => Str(tool["function"]?["name"])!, tool => (JsonNode)tool, StringComparer.Ordinal);
+        }).ToDictionary(tool => Str(tool["function"]?["name"])!, tool => (JsonNode)tool, StringComparer.Ordinal);
         if (_activePlugins.Count > 0 &&
             catalog.TryGetValue("use_plugin", out var activate))
         {
@@ -68,12 +83,15 @@ partial class AgentRunner
                 catalog["use_plugin"] = activate;
             }
         }
-        if (WorkMode && !readOnly) catalog.Add("update_plan", PlanDefinition);
+        if (!readOnly) catalog.Add("update_plan", PlanDefinition);
         if (ClarifyAsync != null) catalog.Add("ask_user", AskDefinition);
         if (!readOnly && user != null && CanDelegate(user, request) && RemainingSubagentTasks(user) is > 0 and var remaining)
         {
             var definition = DelegateDefinition.DeepClone();
-            if (FastMode) definition["function"]!["description"] = PromptText(
+            if (FromVoice(user) && SubagentsRequested.IsMatch(request)) definition["function"]!["description"] = PromptText(
+                "Пользователь просит субагентов. Передай независимые проверки одним вызовом. Укажи цель, точные файлы и ограничения. Субагенты работают только на чтение. Используй уже полученные результаты.",
+                "The user requested subagents. Delegate independent checks in one call with goals, exact files and constraints. Workers are read-only. Reuse completed results.");
+            else if (FastMode) definition["function"]!["description"] = PromptText(
                 "Поручи самостоятельные исследования или проверки субагентам, когда их можно выполнить параллельно и это ускорит задачу. Субагенты работают только на чтение. Короткие задачи и последовательные действия выполняй сам.",
                 "Delegate independent research or checks to read-only subagents when parallel work will save time. Handle short tasks and sequential actions yourself.");
             var tasks = definition["function"]!["parameters"]!["properties"]!["tasks"]!;
@@ -90,8 +108,39 @@ partial class AgentRunner
         return _scopedDefinitions;
     }
 
+    bool ChatAllows(ToolCallEvent call)
+    {
+        if (_scopedDefinitions?.Any(d => Str(d?["function"]?["name"]) == call.Name) != true) return false;
+        if (call.Name is "ask_user" or WebResearch.Name) return true;
+        if (LastUser() is not { } user || ArgsOf(call) is not { } args) return false;
+        var files = Attachment.ListFrom(user);
+        bool Attached(JsonNode? value)
+        {
+            if (Str(value) is not { } path || !Path.IsPathFullyQualified(path)) return false;
+            var full = tools.Context.Resolve(path);
+            return files.Any(file => PathHelper.SamePath(full, file.Path) || file.Kind == AttachmentKind.Folder &&
+                PathHelper.IsInside(full, file.Path) && PathHelper.IsInside(PathHelper.FinalPath(full), PathHelper.FinalPath(file.Path)));
+        }
+        try
+        {
+            if (call.Name == LocalResearchEngine.Name)
+                return Str(args["action"]) == "inspect" && args["directory"] == null && Attached(args["path"]);
+            return call.Name == "local_batch" && ToolRegistry.BatchOperations(args["operations"]) is { } operations &&
+                operations.All(op => op["arguments"] is JsonObject input && Str(op["name"]) switch
+                {
+                    "read" => Attached(input["path"]),
+                    "ranges" => input["files"] is JsonArray ranges && ranges.All(r => r is JsonObject file && Attached(file["path"])),
+                    "grep" or "search_files" => Attached(input["directory"]),
+                    _ => false,
+                });
+        }
+        catch (Exception ex) when (ex is ToolException or ArgumentException or IOException or UnauthorizedAccessException) { return false; }
+    }
+
     async Task<ToolOutcome> ExecuteCallAsync(ToolCallEvent call, CancellationToken ct)
     {
+        if (!WorkMode && !ChatAllows(call))
+            return new("Ошибка: в режиме чата рабочая папка недоступна. Используй только вложения пользователя.", true);
         if (call.Name == LocalContractEngine.Name && ArgsOf(call) is { } contract)
         {
             var evidence = CurrentActions().ToArray();
@@ -140,7 +189,8 @@ partial class AgentRunner
     }
 
     bool CanDelegate(JsonObject user, string request) => WorkMode && UseSubagents && !SubagentsProhibited.IsMatch(request) &&
-        (SubagentsRequested.IsMatch(request) || FastMode && (!AdaptiveModelRouter.IsSimple(request) || Attachment.ListFrom(user).Count > 0));
+        (SubagentsRequested.IsMatch(request) || FastMode && (!AdaptiveModelRouter.IsSimple(request) || Attachment.ListFrom(user).Count > 0)) &&
+        (!FromVoice(user) || Long(MetaOf(user)?["delegated_tasks"]) == 0 || TalkWords.Assignments(request).Length == 0);
 
     async Task<ToolOutcome> DelegateAsync(JsonArray? tasks, CancellationToken ct)
     {
@@ -188,7 +238,7 @@ partial class AgentRunner
     async Task<(string Text, bool Failed, UsageInfo Usage)> RunSubagentAsync(ToolRegistry registry, SemaphoreSlim slots, string model,
         string title, string task, List<Attachment> files, CancellationToken ct)
     {
-        var effort = _noEffortModels.Contains(model) ? null : SubagentEffort?.Invoke(model);
+        var effort = _noEffortModels.Contains(model) ? null : ReasoningEffort;
         var update = new SubagentUpdate(Guid.NewGuid().ToString("N"), title, "В очереди") { Model = model, Provider = Provider, Effort = effort };
         SubagentChanged?.Invoke(update);
         bool entered = false, failed = false;

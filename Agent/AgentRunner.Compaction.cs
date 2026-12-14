@@ -13,8 +13,7 @@ partial class AgentRunner
         public JsonArray Definitions { get; } = definitions;
         public int Steps { get; private set; }
         int _lastLocalSize, _growth, _pressure, _measuredStep;
-        public int LastVerifiedChange { get; set; } = -1;
-        public int LastContractVerification { get; set; } = -2;
+        public int? LastVerifiedChange { get; set; }
         public (int Revision, string Notes)? LastReview { get; set; }
         public int AttemptedBoundary { get; set; } = -1;
         public int AttemptedSize { get; set; }
@@ -171,7 +170,7 @@ partial class AgentRunner
         {
             JsonNode[] messages = [new JsonObject { ["role"] = "system", ["content"] = prompt }, TextMessage(text)];
             var measured = new RequestInputMeter().Measure(Provider, model, messages, null, 0, 0);
-            result = await TrackModelAsync("compaction", model, input, 0, retry =>
+            result = await TrackModelAsync("compaction", model, input, 0, (retry, _) =>
                 Api!.CompleteAsync(model, messages, [], maxSummary, null, (_, _) => { }, _ => { },
                     timeout.Token, callTools: false, retrying: retry), reportRetries: false, input: measured,
                 cancellationReason: () => timeout.IsCancellationRequested ? context.CompactionCancellation : "provider_cancelled");

@@ -50,6 +50,7 @@ public partial class MainWindow
             Child = new ScrollViewer { Content = body, MaxHeight = 320, VerticalScrollBarVisibility = ScrollBarVisibility.Auto },
         };
         run.QuestionFocus = (Button)choices.Children[0];
+        run.VoiceQuestion = (question, reply);
         RefreshComputerProgress(run);
         if (_agent == agent)
         {
@@ -65,6 +66,7 @@ public partial class MainWindow
         finally
         {
             run.Question = run.QuestionFocus = null;
+            run.VoiceQuestion = null;
             RefreshComputerProgress(run, immediately: true);
             if (_agent == agent)
             {

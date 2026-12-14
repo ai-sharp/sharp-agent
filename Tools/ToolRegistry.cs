@@ -6,6 +6,7 @@ public sealed record ToolOutcome(string Output, bool IsError, bool IsWarning = f
     internal FileChange? Change { get; init; }
     internal FileChange[]? Changes { get; init; }
     internal string? CompletedCommand { get; init; }
+    internal int CompletedOperations { get; init; }
     internal string? SavedOutput { get; init; }
     internal IReadOnlyList<ToolImage> Images { get; init; } = [];
 }
@@ -41,6 +42,7 @@ public sealed partial class ToolRegistry
                         LocalResearchEngine.Name => LocalResearchEngine.Tool(),
                         LocalContractEngine.Name => LocalContractEngine.Tool(),
                         LocalTestTools.Name => LocalTestTools.Tool(),
+                        "local_batch" when key.Sandbox => BatchTool(sandbox: true),
                         _ => tool,
                     }));
             return definitions;
@@ -58,6 +60,18 @@ public sealed partial class ToolRegistry
         _byName = _tools.ToDictionary(t => t.Name);
     }
 
+    internal JsonArray ChatDefinitions(bool attachments, bool web)
+    {
+        List<AgentTool> allowed = [];
+        if (attachments)
+        {
+            allowed.Add(BatchTool(attachments: true));
+            allowed.Add(LocalResearchEngine.Tool(inspectOnly: true));
+        }
+        if (web && Context.SandboxRoot == null) allowed.Add(WebResearch.Tool());
+        return BuildDefinitions(allowed);
+    }
+
     static JsonArray BuildDefinitions(IEnumerable<AgentTool> tools) => new(tools.Select(t => (JsonNode?)new JsonObject
     {
         ["type"] = "function",
@@ -69,6 +83,9 @@ public sealed partial class ToolRegistry
     public static bool IsErrorOutput(string output) => ErrorPrefixes.Any(prefix => output.StartsWith(prefix, StringComparison.Ordinal));
 
     public static bool CommandFailed(string output) => CommandLog.ResultOf(output) is { } result && result != "код 0";
+
+    internal static bool IsWarningOutput(string name, string output) => name == "local_batch" && IsPartialBatch(output) ||
+        name is "exec_command" or "run_plugin" or ScriptRegistry.Name or LocalTestTools.Name && CommandFailed(output);
 
     public async Task<ToolOutcome> ExecuteAsync(string name, string argumentsJson, Func<ConfirmRequest, Task<bool>>? confirm,
         CancellationToken ct, Action? executionStarted = null, bool allowBrowser = false, Action? executionWaiting = null)
@@ -113,8 +130,7 @@ public sealed partial class ToolRegistry
                     return tool.Handler(toolArgs, Context, ct);
                 }, ct);
                 bool error = name == "local_batch" && IsErrorOutput(output);
-                bool warning = name == "local_batch" && IsPartialBatch(output) ||
-                    name is "exec_command" or "run_plugin" or ScriptRegistry.Name or LocalTestTools.Name && CommandFailed(output);
+                bool warning = IsWarningOutput(name, output);
                 var (change, diff) = error || warning ? (null, null) :
                     FileChanges.Complete(Context, pending, name == "generate_image" ? ImageTools.SavedPath(output) : null);
                 var saved = (output.Length > 2400 && ToolOutputStore.Applies(name) || output.Length > MaxToolOutputChars)
@@ -124,7 +140,7 @@ public sealed partial class ToolRegistry
                     output = output[..MaxToolOutputChars] + $"\n... (результат обрезан до {MaxToolOutputChars} символов)";
                 return new ToolOutcome(output, error, warning, diff) { Change = change, SavedOutput = saved,
                     Changes = toolArgs.PatchChanges?.Select(item => FileChanges.RecordPatch(Context, item)).ToArray(),
-                    CompletedCommand = toolArgs.CompletedCommand, Images = toolArgs.Images };
+                    CompletedCommand = toolArgs.CompletedCommand, CompletedOperations = toolArgs.CompletedOperations, Images = toolArgs.Images };
             }, ct);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }

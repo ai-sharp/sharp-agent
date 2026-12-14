@@ -101,7 +101,7 @@ public partial class MainWindow
     {
         if (SettingsOpen) return;
         var dialog = new Microsoft.Win32.OpenFileDialog { Title = Tr("Прикрепить файлы", "Attach files"), Multiselect = true, CheckFileExists = true };
-        if (Directory.Exists(_toolContext.WorkingDirectory)) dialog.InitialDirectory = _toolContext.WorkingDirectory;
+        if (_agent.WorkMode && Directory.Exists(_toolContext.WorkingDirectory)) dialog.InitialDirectory = _toolContext.WorkingDirectory;
         if (dialog.ShowDialog(ActiveChatWindow) == true) _ = AddAttachmentsAsync(dialog.FileNames);
         FocusAttachmentInput();
     }
@@ -110,7 +110,7 @@ public partial class MainWindow
     {
         if (SettingsOpen) return;
         var dialog = new Microsoft.Win32.OpenFolderDialog { Title = Tr("Прикрепить папку", "Attach folder"), Multiselect = true };
-        if (Directory.Exists(_toolContext.WorkingDirectory)) dialog.InitialDirectory = _toolContext.WorkingDirectory;
+        if (_agent.WorkMode && Directory.Exists(_toolContext.WorkingDirectory)) dialog.InitialDirectory = _toolContext.WorkingDirectory;
         if (dialog.ShowDialog(this) == true) _ = AddAttachmentsAsync(dialog.FolderNames);
         InputBox.Focus();
     }

@@ -21,27 +21,15 @@ partial class AgentRunner
         _completedWrites.Clear();
         foreach (var (call, result, _) in CurrentActions())
             if (MetaOf(result) is { } meta && Str(meta["written_path"]) is { } path && Str(meta["written_hash"]) is { } hash)
-                _completedWrites[WriteKey(call)] = new(call.Id, AppPaths.Relocate(path), hash,
+                _completedWrites[CallKey(call)] = new(call.Id, AppPaths.Relocate(path), hash,
                     $"Действие уже успешно выполнено до остановки. Файл {path} сохранил записанное содержимое. " +
                     $"Переходи к оставшимся шагам. Предыдущий результат: {Str(result["content"])?.Split('\n', 2)[0]}");
     }
 
     CompletedWrite? CompletedWriteOf(ToolCallEvent call) =>
-        _completedWrites.Count > 0 && _completedWrites.TryGetValue(WriteKey(call), out var completed) &&
+        _completedWrites.Count > 0 && _completedWrites.TryGetValue(CallKey(call), out var completed) &&
         WriteTarget(call) is { } path && PathHelper.SamePath(path, completed.Path) && FileChanges.CurrentHash(path) == completed.Hash
             ? completed : null;
-
-    static string WriteKey(ToolCallEvent call)
-    {
-        static JsonNode? Ordered(JsonNode? value) => value switch
-        {
-            JsonObject map => new JsonObject(map.OrderBy(pair => pair.Key, StringComparer.Ordinal)
-                .Select(pair => KeyValuePair.Create(pair.Key, Ordered(pair.Value)))),
-            JsonArray list => new JsonArray([.. list.Select(Ordered)]),
-            _ => value?.DeepClone(),
-        };
-        return call.Name + " " + Ordered(ArgsOf(call))?.ToJsonString(Compact);
-    }
 
     string? WriteTarget(ToolCallEvent call)
     {

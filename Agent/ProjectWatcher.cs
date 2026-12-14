@@ -96,6 +96,8 @@ sealed class ProjectWatcher : IDisposable
                 NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName | NotifyFilters.LastWrite | NotifyFilters.Size };
             _watcher.Changed += (_, args) =>
             {
+                // Git can touch these directory timestamps during an inspection. Changes to their contents arrive separately.
+                if (args.Name is @".git\refs" or @".git\hooks" or @".git\objects" && Directory.Exists(args.FullPath)) return;
                 TrackInspectionChange(args.FullPath);
                 if (LocalResearchEngine.Supports(args.FullPath)) Enqueue(args.FullPath);
             };

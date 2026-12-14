@@ -14,7 +14,7 @@ partial class ShellTools
         return schema;
     }
 
-    static string[] Commands(ToolArgs args)
+    internal static string[] Commands(ToolArgs args)
     {
         var batch = args.Array("commands");
         if (batch.Count == 0) return [args.Required("command")];
@@ -72,7 +72,7 @@ partial class ShellTools
     [GeneratedRegex("""
         \A\s*(?:
             Get-Content\s+(?:-(?:Literal)?Path\s+)?(?<quote>['"])(?<path>[\p{L}\p{N}._/\\\x20-]+)\k<quote>
-            (?:\s+-Encoding\s+UTF8)?(?:\s*\|\s*Select-Object\s+-Skip\s+\d{1,9}\s+-First\s+\d{1,9})?
+            (?:\s+-Encoding\s+UTF8)?(?:\s+-TotalCount\s+\d{1,9})?(?:\s*\|\s*Select-Object\s+-Skip\s+\d{1,9}\s+-First\s+\d{1,9})?
             |
             \$p\s*=\s*(?<quote>['"])(?<path>[\p{L}\p{N}._/\\\x20-]+)\k<quote>\s*;\s*
             \$a\s*=\s*Get-Content\s+(?:-(?:Literal)?Path\s+)?\$p(?:\s+-Encoding\s+UTF8)?\s*;\s*

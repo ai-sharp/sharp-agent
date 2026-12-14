@@ -97,7 +97,8 @@ public partial class MainWindow
                 ? await Task.Run(() =>
                 {
                     if (!VoicePackage.RecognitionReady(mode)) throw new IOException(Tr("Не установлен голосовой пакет.", "The voice package is missing."));
-                    using var voice = new LocalVoice(recognize: true, mode: mode);
+                    using var voice = new LocalVoice();
+                    voice.PrepareRecognition(mode);
                     return voice.RecognizeRecording(wav, ct);
                 }, ct)
                 : await Groq.TranscribeAsync(_config.GroqApiKey ?? throw new ApiException(

@@ -20,6 +20,7 @@ static class NativeChecks
         var thread = new Thread(() =>
         {
             var dispatcher = Dispatcher.CurrentDispatcher;
+            Exception? failure = null;
             dispatcher.InvokeAsync(async () =>
             {
                 try
@@ -30,12 +31,13 @@ static class NativeChecks
                     ScreenBaseline(root);
                     await OcrAsync(root);
                     if (Environment.GetEnvironmentVariable("SHARP_AGENT_TEST_BROWSER") == "1") await BrowserAsync(root);
-                    done.SetResult();
                 }
-                catch (Exception ex) { done.SetException(ex); }
+                catch (Exception ex) { failure = ex; }
                 finally { dispatcher.InvokeShutdown(); }
             });
             Dispatcher.Run();
+            if (failure == null) done.SetResult();
+            else done.SetException(failure);
         });
         thread.IsBackground = true;
         thread.SetApartmentState(ApartmentState.STA);
@@ -45,6 +47,33 @@ static class NativeChecks
 
     static void WindowsControls(string root)
     {
+        var command = "git status --short\r\n" + new string('x', 90);
+        var line = command.ReplaceLineEndings(" ");
+        if (SharpAgent.MainWindow.CommandCaption(command, false) != UiLanguage.Tr("Выполнена команда ", "Ran command ") + line ||
+            SharpAgent.MainWindow.CommandCaption(command, true) != UiLanguage.Tr("Не удалось выполнить команду ", "Failed to run command ") + line)
+            throw new InvalidOperationException("Command rows need one full line with the matching outcome before layout trimming.");
+        var progress = new StackPanel();
+        var first = SharpAgent.MainWindow.ProgressSection.AddGroupedTool(progress, new TextBlock(), Glyphs.Terminal, "git status");
+        if (!first.View.IsExpanded) throw new InvalidOperationException("Actions should be visible when a group starts.");
+        first.View.IsExpanded = false;
+        var second = SharpAgent.MainWindow.ProgressSection.AddGroupedTool(progress, new TextBlock(), Glyphs.Search, "Search App.xaml");
+        first.FinishTool(true);
+        if (first != second || second.View.IsExpanded || !second.IsRunning || second.Items.Children.Count != 2 ||
+            second.Label.Text != "Search App.xaml" || ((DockPanel)second.View.Header).Children.Count != 2 ||
+            System.Windows.Automation.AutomationProperties.GetItemStatus(first.View).Length == 0)
+            throw new InvalidOperationException("Only the latest action and its icon belong in the group header after an error.");
+        progress.Children.Add(new TextBlock { Text = "Next step" });
+        var next = SharpAgent.MainWindow.ProgressSection.AddGroupedTool(progress, new TextBlock(), Glyphs.Terminal, "dotnet test");
+        second.FinishTool(false);
+        if (next == first || progress.Children.Count != 3 || !next.View.IsExpanded || first.IsRunning || !next.IsRunning || next.Label.Text != "dotnet test")
+            throw new InvalidOperationException("Visible commentary must separate independent tool groups.");
+        SharpAgent.MainWindow.ProgressSection.AddGroupedTool(progress, new TextBlock(), Glyphs.Terminal, "git diff --stat");
+        next.FinishTool(true);
+        next.FinishTool(false);
+        if (next.Label.Text != "git diff --stat" || ((DockPanel)next.View.Header).Children.Count != 2)
+            throw new InvalidOperationException("Expanded groups keep the latest command without a count or error badge.");
+        next.View.IsExpanded = false;
+        if (next.Label.Text != "git diff --stat") throw new InvalidOperationException("A collapsed group keeps the latest command.");
         var view = (Grid)SharpAgent.MainWindow.DiffView("Example.cs",
             new FileDiff("@@ -40,2 +40,2 @@\n-old one\n-old two\n+new one\n+new two", 2, 2), 20);
         var side = (ScrollViewer)view.Children[2];

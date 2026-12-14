@@ -28,7 +28,7 @@ partial class AgentRunner
     List<Plugin> AvailablePlugins() => _plugins ??= PluginTools.Load(tools.Context.PluginsFolder);
 
     internal string? PendingLocalCommand =>
-        CanContinue && LastUser() is { } user && Attachment.ListFrom(user).Count == 0 && ExtractText(user["content"]) is { } task
+        WorkMode && CanContinue && LastUser() is { } user && Attachment.ListFrom(user).Count == 0 && ExtractText(user["content"]) is { } task
             ? LocalActionRouter.Match(task) : null;
 
     JsonObject? LastUser() => _history.LastIndex(ChatJournal.Flags.User) is >= 0 and var at ? (JsonObject)_history[at] : null;
@@ -96,7 +96,7 @@ partial class AgentRunner
         await CheckpointAsync([name]);
         var result = await ExecuteCallAsync(call, ct);
         ToolCallFinished?.Invoke(new(call.Id, name, result.Output, result.IsError, result.IsWarning) { Change = result.Change });
-        if (result.Change == null && name is not ("exec_command" or LocalTestTools.Name or WebResearch.Name))
+        if (result.Change == null && name is not ("exec_command" or "delegate_tasks" or LocalTestTools.Name or WebResearch.Name))
         {
             await CheckpointAsync([]);
             return result;
@@ -108,6 +108,7 @@ partial class AgentRunner
                 ["function"] = new JsonObject { ["name"] = name, ["arguments"] = call.ArgumentsJson } }),
         });
         var tool = ToolMessage(call.Id, result.Output, result.Diff);
+        RecordDelegatedUsage(tool, result);
         if (name == "exec_command" && VerificationCommand(call)) EnsureMeta(tool)["verification"] = true;
         if (result.Restriction != null) EnsureMeta(tool)["command_restricted"] = true;
         RecordChange(call, tool, result.Change);
@@ -116,6 +117,15 @@ partial class AgentRunner
         await SaveAsync();
         await CheckpointAsync([]);
         return result;
+    }
+
+    void RecordDelegatedUsage(JsonObject message, ToolOutcome outcome)
+    {
+        if (outcome.DelegatedUsage is not { } usage) return;
+        var meta = EnsureMeta(message);
+        meta["provider"] = Provider.ToString();
+        meta["model"] = _model;
+        usage.Save(meta);
     }
 
     async Task<ProjectVerification.Result> VerifyAsync(ProjectVerification.Recipe recipe, CancellationToken ct)
@@ -173,7 +183,7 @@ partial class AgentRunner
     Task CheckpointAsync(string[] pending, bool remember = false)
     {
         _pendingLocalOperations = pending;
-        if (IsTemporary || delegated || ChatPath is not { } chat) return Task.CompletedTask;
+        if (!WorkMode || IsTemporary || delegated || ChatPath is not { } chat) return Task.CompletedTask;
         var changes = CurrentActions().SelectMany(entry => ChangesOf(entry.Result))
             .Where(change => PathHelper.IsInside(change.Path, tools.Context.WorkingDirectory)).ToArray();
         var checkpoint = new TaskCheckpoint(Str(MetaOf(LastUser())?[SentAtField]), _history.Count, PlanNote(),

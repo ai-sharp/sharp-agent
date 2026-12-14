@@ -10,14 +10,14 @@ public partial class MainWindow
     static ErrorFix FixFor(ApiException ex) => ex.Code == ChatGptClient.LimitCode ? ErrorFix.Usage
         : ex.Code != ChatGptClient.InvalidUserCode && ex.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden ? ErrorFix.Settings : ErrorFix.Retry;
 
-    sealed record ToolRow(string Id, string Name, string ArgumentsJson, StackPanel Root, Panel Header, Shimmer Label, TextBlock Status, Button Expand)
+    sealed record ToolRow(string Name, string ArgumentsJson, StackPanel Root, DockPanel Header, Shimmer Label, Button Expand, ProgressSection Group)
     {
         public string? CommandText { get; init; }
+        public bool Failed;
         public string? FilePath, Output;
         public FrameworkElement? Subject;
         public RevealPanel? Details;
         public FileDiff? Diff;
-        public ProgressSection? Group;
     }
 
     readonly record struct ToolSubject(string? Text, string? File = null);
@@ -27,17 +27,15 @@ public partial class MainWindow
     sealed class ChatRenderState(Panel? target = null)
     {
         public readonly Panel? Target = target;
-        public readonly Dictionary<string, ToolRow> ToolRows = new();
+        public readonly Dictionary<string, ToolRow[]> ToolRows = new();
         public readonly Dictionary<string, string> ActiveTools = new();
         public readonly List<ProducedFile> TurnFiles = [];
         public List<string> TurnPictures = [];
         public readonly List<(FrameworkElement View, ProducedFile[] Files)> ChangeCards = [];
-        public readonly Dictionary<string, ProgressSection> FileEditGroups = new(StringComparer.OrdinalIgnoreCase);
         public StackPanel? LastAnswer;
         public FrameworkElement? LastStopNotice;
         public ProgressSection? Progress;
-        public ProgressSection? Commands;
-        public UIElement? SingleCommand;
+        public ModelProgress? RenderedProgress;
         public RichTextBox? ReasoningRow, CommentaryRow;
         public TextBlock? ProgressHint;
         public ToolCallEvent? PendingPlan;
@@ -84,7 +82,6 @@ public partial class MainWindow
         ReleaseStickyProgress();
         FlushTurnFiles();
         _chatView.ChangeCards.Clear();
-        _chatView.FileEditGroups.Clear();
         _chatView.LastStopNotice = null;
         _chatView.Progress = null;
         _chatView.ProgressHint = null;
@@ -225,6 +222,13 @@ public partial class MainWindow
 
     static Border BlockBox(UIElement child, Thickness padding) =>
         new Border { CornerRadius = new(12), Padding = padding, Child = child }.Paint(BackgroundProperty, "BlockBg");
+
+    static FrameworkElement ToolIcon(string glyph) => glyph != Glyphs.Terminal ? GlyphText(glyph, 16, "TextMuted", new(0, 0, 8, 0))
+        : new System.Windows.Shapes.Path
+        {
+            Data = (Geometry)Application.Current.Resources["TerminalMark"], Width = 16, Height = 16, Margin = new(0, 0, 8, 0),
+            VerticalAlignment = VerticalAlignment.Center, StrokeLineJoin = PenLineJoin.Round,
+        }.Paint(System.Windows.Shapes.Shape.StrokeProperty, "TextMuted");
 
     static TextBlock BlockLabel(string text) => new TextBlock { Text = text, FontSize = 12 }.Paint(ForegroundProperty, "TextDim");
 
@@ -425,7 +429,7 @@ public partial class MainWindow
             UpdateWorkStatus();
         }
         if (e.Name == "update_plan") _chatView.PendingPlan = e;
-        else AddToolRow(e.Id, e.Name, e.ArgumentsJson);
+        else AddToolRows(e.Id, e.Name, e.ArgumentsJson);
     }
 
     static string? ToolStatus(ToolCallEvent e)
@@ -475,8 +479,8 @@ public partial class MainWindow
             CompletePlan(plan.Id, plan.ArgumentsJson, e.Output, e.IsError);
             return;
         }
-        if (!_chatView.ToolRows.TryGetValue(e.Id, out var row)) return;
-        CompleteToolRow(row, e.Output, e.IsError, e.IsWarning, e.Diff, e.Change);
+        if (!_chatView.ToolRows.TryGetValue(e.Id, out var rows)) return;
+        CompleteToolRows(rows, e.Output, e.IsError, e.IsWarning, e.Diff, e.Change);
         if (e.Changes != null)
             foreach (var change in e.Changes) NoteProduced(change.Path, FileChanges.NetDiff(_toolContext, change), change.Created, change, false);
         if (!e.IsError && _chatView.TurnFiles.Count > 0 && !ToolRegistry.IsReadOnly(e.Name)) UpdateChangesPill();
@@ -599,66 +603,72 @@ public partial class MainWindow
         _ => (Glyphs.Tool, Tr("Действие агента", "Agent action")),
     };
 
-    ProgressSection? AddToolRowProgress(string name, string? path, UIElement item)
+    ToolRow[] AddToolRows(string id, string name, string argumentsJson, string? completedCommand = null)
     {
-        if (name is not ("write_file" or "edit_file") || path == null)
-            return AddProgressTool(name, item);
-        var progress = EnsureProgress();
-        if (!_chatView.FileEditGroups.TryGetValue(path, out var group))
-            group = _chatView.FileEditGroups[path] = ProgressSection.Collapsed(Tr("Правки файла · ", "File edits · ") + ShortName(path), Glyphs.Edit, progress.Items);
-        group.Items.Children.Add(item);
-        group.SetTitle(Tr($"Правки файла · {ShortName(path)} · {group.Items.Children.Count}", $"File edits · {ShortName(path)} · {group.Items.Children.Count}"));
-        return group;
-    }
-
-    ToolRow AddToolRow(string id, string name, string argumentsJson, string? completedCommand = null)
-    {
-        if (!ComputerTools.IsControl(name) && _chatView.Progress is { } progress) progress.Computer = null;
         if (name == "exec_command" && ArgumentOf(argumentsJson, "session_id") is { } session)
         {
             var pending = ShellTools.Sessions.Running(session);
-            var previous = _chatView.ToolRows.FirstOrDefault(entry => entry.Value.Name == name && entry.Value.Output == pending);
+            var previous = _chatView.ToolRows.FirstOrDefault(entry => entry.Value[0].Name == name && entry.Value[0].Output == pending);
             if (previous.Value is { } source)
             {
                 _chatView.ToolRows.Remove(previous.Key);
                 return _chatView.ToolRows[id] = source;
             }
         }
+        SetProgressHint(null);
+        var commands = name == "exec_command" ? CommandLines(argumentsJson) : [];
+        return _chatView.ToolRows[id] = commands.Length == 0 ? [AddToolRow(name, argumentsJson, completedCommand)]
+            : commands.Select(command => AddToolRow(name, argumentsJson, command)).ToArray();
+    }
+
+    ToolRow AddToolRow(string name, string argumentsJson, string? command)
+    {
         var (glyph, label) = Describe(name, argumentsJson);
-        var running = new Shimmer { Text = label, Margin = new(0, 0, 6, 0), VerticalAlignment = VerticalAlignment.Center, IsActive = true };
-        var status = new TextBlock
+        if (command != null) command = VisibleCommand(command);
+        var target = name == "exec_command" ? default : DescribeToolSubject(name, argumentsJson, null);
+        var subject = MakeSubject(target);
+        var running = new Shimmer
         {
-            FontFamily = Theme.Icons, FontSize = 14, Margin = new(8, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center, Visibility = Visibility.Collapsed,
+            Text = name == "exec_command" ? CommandCaption(command, null) : label,
+            TextTrimming = TextTrimming.CharacterEllipsis, IsActive = true, VerticalAlignment = VerticalAlignment.Center,
+            Margin = subject == null ? default : new(0, 0, 5, 0),
         };
-        var expand = Theme.IconButton(Glyphs.ChevronRight, Tr($"Подробности действия «{label}»", $"Details for “{label}”"), 24, 12);
-        expand.Style = Theme.Style("QuietIconButton");
-        expand.Margin = new(4, 0, 0, 0);
-        expand.Visibility = Visibility.Collapsed;
-        // Left-aligned so the trailing status and chevron follow the text, which trims when the row is full.
-        var header = new DockPanel { Background = Brushes.Transparent, HorizontalAlignment = HorizontalAlignment.Left, MinHeight = 33 };
-        if (name != "search_text")
-        {
-            header.Children.Add(GlyphText(glyph, 16, "TextMuted", new(0, 0, 8, 0)));
-            header.Children.Add(running);
-        }
-        foreach (var tail in new FrameworkElement[] { expand, status })
-        {
-            DockPanel.SetDock(tail, Dock.Right);
-            header.Children.Add(tail);
-        }
-        var command = name == "exec_command" ? CommandText(argumentsJson, completedCommand) : null;
-        var subject = MakeSubject(name, argumentsJson, command);
+        var header = new DockPanel { Children = { ToolIcon(glyph), running } };
         if (subject != null) header.Children.Add(subject);
-        var root = new StackPanel { Children = { header } };
-        var row = new ToolRow(id, name, argumentsJson, root, header, running, status, expand)
+        var expand = new Button
         {
-            Subject = subject, CommandText = command, FilePath = name is "write_file" or "edit_file" ? ResolvePath(ArgumentOf(argumentsJson, "path")) : null,
+            Style = Theme.Style("RowButton"), Content = header, Padding = new(0), MinHeight = 33,
+            HorizontalContentAlignment = HorizontalAlignment.Stretch, IsTabStop = false, ToolTip = command,
         };
-        header.MouseLeftButtonUp += (_, _) => ToggleDetails(row);
-        expand.Click += (_, _) => ToggleDetails(row);
-        _chatView.ToolRows[id] = row;
-        row.Group = AddToolRowProgress(name, row.FilePath, root);
+        AutomationProperties.SetName(expand, running.Text);
+        var root = new StackPanel { Children = { expand } };
+        var group = ProgressSection.AddGroupedTool(EnsureProgress().Items, root, glyph, command ?? ActionTitle(name, label, target));
+        var row = new ToolRow(name, argumentsJson, root, header, running, expand, group)
+        {
+            Subject = subject, CommandText = command, FilePath = name is "write_file" or "edit_file" ? target.File : null,
+        };
+        expand.Click += (_, e) => { if (e.OriginalSource == expand) ToggleDetails(row); };
         return row;
+    }
+
+    string VisibleCommand(string command) => VoiceDetail(command) ?? Tr("[скрыто]", "[hidden]");
+
+    internal static string CommandCaption(string? command, bool? failed)
+    {
+        var status = failed switch
+        {
+            null => Tr("Выполняется команда", "Running command"),
+            true => Tr("Не удалось выполнить команду", "Failed to run command"),
+            false => Tr("Выполнена команда", "Ran command"),
+        };
+        return string.IsNullOrWhiteSpace(command) ? status : status + " " + command.ReplaceLineEndings(" ").Replace('\t', ' ').Trim();
+    }
+
+    string ActionTitle(string name, string label, ToolSubject subject)
+    {
+        if (VoiceDetail(subject.Text) is not { } detail) return label;
+        var preview = OneLine(detail);
+        return name is "exec_command" or "local_batch" || ComputerTools.IsControl(name) ? preview : label + " · " + preview;
     }
 
     static string? ArgumentOf(string argumentsJson, string key)
@@ -667,20 +677,15 @@ public partial class MainWindow
         catch { return null; }
     }
 
-    internal static string? CommandText(string argumentsJson, string? completed = null)
+    internal static string? CommandText(string argumentsJson, string? completed = null) =>
+        CommandLines(argumentsJson) is { Length: > 0 } lines ? string.Join('\n', lines) : completed;
+
+    static string[] CommandLines(string argumentsJson)
     {
         var args = ParseObject(argumentsJson);
-        if (args == null) return completed;
-        var options = new ToolArgs(args);
-        if (options.Optional("command") is { } command) return command;
-        if (args["commands"] is JsonArray commands)
-        {
-            var batch = commands.OfType<JsonValue>().Select(value => value.TryGetValue<string>(out var line) ? line : null)
-                .Where(line => !string.IsNullOrWhiteSpace(line));
-            var text = string.Join("\n", batch);
-            if (text.Length != 0) return text;
-        }
-        return completed;
+        if (args == null || args["session_id"] != null) return [];
+        try { return ShellTools.Commands(new(args)); }
+        catch (ToolException) { return []; }
     }
 
     string? ResolvePath(string? path)
@@ -690,14 +695,33 @@ public partial class MainWindow
         catch (ToolException) { return null; }
     }
 
-    FrameworkElement? MakeSubject(string tool, string argumentsJson, string? command)
+    FrameworkElement? MakeSubject(ToolSubject subject)
     {
-        var subject = DescribeToolSubject(tool, argumentsJson, command);
         if (subject.File is { } file) return _links.FileRef(file, subject.Text);
         return string.IsNullOrWhiteSpace(subject.Text) ? null : new TextBlock
         {
             Text = subject.Text, TextTrimming = TextTrimming.CharacterEllipsis, VerticalAlignment = VerticalAlignment.Center,
         }.Paint(ForegroundProperty, "TextMuted");
+    }
+
+    internal static string? BatchSummary(JsonObject? batch)
+    {
+        if (ToolRegistry.BatchOperations(batch?["operations"]) is not { } operations) return null;
+        return string.Join(", ", operations.Select(operation =>
+        {
+            var args = operation["arguments"] as JsonObject;
+            return Str(operation["name"]) switch
+            {
+                "read" => Describe("read_file").Label + " " + ShortName(Str(args?["path"])),
+                "ranges" => Describe("read_many").Label,
+                "grep" => Describe("search_text").Label + " «" + Str(args?["query"]) + "»",
+                "search_files" => Describe("search_files").Label + " " + Str(args?["pattern"]),
+                "git_status" => "git status",
+                "git_diff" => "git diff",
+                "diagnostics" => Tr("Диагностика", "Diagnostics"),
+                _ => null,
+            };
+        }).OfType<string>());
     }
 
     ToolSubject DescribeToolSubject(string tool, string argumentsJson, string? command, bool forOverlay = false)
@@ -712,13 +736,16 @@ public partial class MainWindow
                 Get("session_id") is { Length: > 0 } ? Tr("Получение результата", "Waiting for the result") : null),
             "search_files" => new(Preview(Get("pattern"))),
             "search_text" => new(Preview(Get("query")) is { Length: > 0 } query ? query : Tr("Запрос без текста", "Empty search query")),
+            "local_batch" => new(Preview(VoiceDetail(BatchSummary(args)))),
+            WebResearch.Name => new(Preview(VoiceDetail(Get("query") ?? Get("repository")))),
+            ScriptRegistry.Name or LocalTestTools.Name => new(Preview(Get("id"))),
             LocalResearchEngine.Name when Get("action") == "search" => new(Preview(Get("query"))),
             LocalResearchEngine.Name when Get("action") == "index" => new(Preview(ShortName(Get("directory")))),
             "generate_image" => new(Preview(Get("prompt"))),
             "use_plugin" => new(Get("name")),
             "read_log" => new(Get("log_id")),
             "run_plugin" => new($"{Get("name")} · {Get("script")}"),
-            ComputerTools.Name or ComputerTools.AppName => new(Preview($"{ComputerActivity(Get("action"))} {(Get("element") ?? Get("path") ?? (forOverlay ? null : Get("text")) ?? Get("window"))}".TrimEnd())),
+            ComputerTools.Name or ComputerTools.AppName => new(Preview($"{ComputerActivity(Get("action"))} {(Get("element") ?? Get("path") ?? Get("window"))}".TrimEnd())),
             "delete_path" => new(ShortName(Get("path"))),
             "move_path" or "copy_path" => new($"{ShortName(Get("source"))} → {ShortName(Get("destination"))}"),
             "get_system_info" or "update_plan" => default,
@@ -726,30 +753,53 @@ public partial class MainWindow
         };
     }
 
-    void CompleteToolRow(ToolRow row, string output, bool isError, bool isWarning = false, FileDiff? diff = null, FileChange? change = null, bool undone = false)
+    void CompleteToolRows(ToolRow[] rows, string output, bool isError, bool isWarning = false, FileDiff? diff = null, FileChange? change = null, bool undone = false)
     {
-        if (row.Name == "exec_command" && ShellTools.Sessions.RunningId(output) != null)
+        if (rows[0].Name == "exec_command" && ShellTools.Sessions.RunningId(output) != null)
         {
-            row.Output = output;
+            foreach (var row in rows) row.Output = output;
             return;
         }
-        row.Label.IsActive = false;
-        if (isError || isWarning)
+        if (rows.Length > 1 && !isError && CommandLog.BatchResults(output, rows.Length) is { } parts)
         {
-            row.Status.Text = isError ? Glyphs.Cancel : Glyphs.Warning;
-            row.Status.Paint(ForegroundProperty, isError ? "DangerText" : "Warning");
-            row.Status.Visibility = Visibility.Visible;
-            row.Status.ToolTip = isError ? Tr("Не выполнено", "Failed") : row.Name == "local_batch"
-                ? Tr("Пакет выполнен частично", "Batch partially completed")
-                : "Команда завершилась с ошибкой или по таймауту — раскройте подробности";
-            var line = output.Split('\n')[0].Trim();
-            if (!line.StartsWith(CommandLog.ExitPrefix, StringComparison.Ordinal))
+            for (int i = 0; i < rows.Length; i++)
+                CompleteToolRow(rows[i], parts[i], false, ToolRegistry.CommandFailed(parts[i]));
+            return;
+        }
+        foreach (var row in rows) CompleteToolRow(row, output, isError, isWarning, diff, change, undone);
+    }
+
+    void CompleteToolRow(ToolRow row, string output, bool isError, bool isWarning, FileDiff? diff = null, FileChange? change = null, bool undone = false)
+    {
+        row.Label.IsActive = false;
+        row.Failed = isError || isWarning;
+        if (row.Name == "exec_command") row.Label.Text = CommandCaption(row.CommandText, row.Failed);
+        else if (!row.Failed)
+            row.Label.Text = row.Name switch
             {
-                row.Root.Children.Add(new TextBlock
-                {
-                    Text = Shorten(line, 220), TextWrapping = TextWrapping.Wrap, Margin = new(24, 0, 0, 6),
-                }.Paint(ForegroundProperty, isError ? "DangerText" : "Warning"));
-                if (isError) row.Group?.ShowError(Shorten(line, 100));
+                "read_file" => Tr("Прочитан файл", "Read file"),
+                "read_many" => Tr("Прочитаны файлы", "Read files"),
+                "list_directory" => Tr("Просмотрена папка", "Listed folder"),
+                "write_file" => Tr("Записан файл", "Wrote file"),
+                "edit_file" => Tr("Изменён файл", "Edited file"),
+                "create_directory" => Tr("Создана папка", "Created folder"),
+                "search_text" or "search_files" => Tr("Выполнен поиск", "Searched for"),
+                "delegate_tasks" => Tr("Получены результаты субагентов", "Received subagent results"),
+                PatchTool.Name => Tr("Применён патч", "Applied patch"),
+                WebResearch.Name => Tr("Выполнен поиск в интернете", "Searched the web"),
+                _ => row.Label.Text,
+            };
+        row.Group.FinishTool(row.Failed);
+        if (row.Failed)
+        {
+            var status = row.Name == "local_batch" && isWarning ? Tr("Пакет выполнен частично", "Batch partially completed") : Tr("Не выполнено", "Failed");
+            AutomationProperties.SetItemStatus(row.Expand, status);
+            if (row.Name != "exec_command")
+            {
+                var issue = GlyphText(isError ? Glyphs.Cancel : Glyphs.Warning, 14, isError ? "DangerText" : "Warning", new(8, 0, 0, 0));
+                issue.ToolTip = status;
+                DockPanel.SetDock(issue, Dock.Right);
+                row.Header.Children.Insert(1, issue);
             }
         }
         else if (row.Name is "move_path" or "copy_path" && ResultTarget(output) is { } target)
@@ -790,11 +840,12 @@ public partial class MainWindow
         {
             var summary = DiffSummary(row.Diff.Added, row.Diff.Removed);
             DockPanel.SetDock(summary, Dock.Right);
-            row.Header.Children.Insert(row.Header.Children.IndexOf(row.Status) + 1, summary);
+            row.Header.Children.Insert(1, summary);
         }
         if (!isError && change != null) NoteProduced(change.Path, row.Diff, change.Created, change, undone);
         else if (!isError && !isWarning && Produced(row.Name, row.ArgumentsJson, row.FilePath, output) is { } produced) NoteProduced(produced.Path, row.Diff, produced.Created, null, undone);
-        row.Expand.Visibility = Visibility.Visible;
+        row.Expand.IsTabStop = true;
+        row.Expand.Cursor = Cursors.Hand;
         ShowExpandState(row, open: false);
     }
 
@@ -872,7 +923,7 @@ public partial class MainWindow
 
     void ToggleDetails(ToolRow row)
     {
-        if (row.Output is not { } output) return;
+        if (row.Label.IsActive || row.Output is not { } output) return;
         if (row.Details == null && row.Name == WebResearch.Name)
         {
             var links = new StackPanel { Margin = new(24, 4, 0, 8) };
@@ -885,7 +936,7 @@ public partial class MainWindow
             if (links.Children.Count == 0)
                 links.Children.Add(new TextBlock
                 {
-                    Text = IsShown(row.Status) ? output : Tr("Источники не найдены", "No sources found"),
+                    Text = row.Failed ? output : Tr("Источники не найдены", "No sources found"),
                     TextWrapping = TextWrapping.Wrap,
                 }.Paint(ForegroundProperty, "TextMuted"));
             row.Details = new RevealPanel { Child = links };
@@ -922,7 +973,7 @@ public partial class MainWindow
                     output = Regex.Replace(output, @"(?m)^(Команда [1-6]\r?\n)" + CommandLog.ExitPrefix + @"-?\d+\r?\n", "$1");
             }
             var command = row.CommandText;
-            bool hasCommand = row.Name == "exec_command" && ArgumentOf(row.ArgumentsJson, "command") != null;
+            bool hasCommand = command != null;
             var raw = SelectableText(KeepEnds(hasCommand ? output : Tr($"Параметры:\n{PrettyJson(row.ArgumentsJson)}\n\nРезультат:\n{output}", $"Parameters:\n{PrettyJson(row.ArgumentsJson)}\n\nResult:\n{output}"), 16_000),
                 "TextSoft", mono: true, fontSize: 12.5);
             raw.MaxHeight = 360;
@@ -937,7 +988,7 @@ public partial class MainWindow
             TextBlock.SetLineHeight(code, 19);
             var state = BlockLabel(row.Name == "local_batch" && ToolRegistry.IsPartialBatch(output)
                 ? Tr("Выполнено частично", "Partially completed")
-                : IsShown(row.Status) ? Tr("Не выполнено", "Failed") : Tr("Выполнено", "Completed"));
+                : row.Failed ? Tr("Не выполнено", "Failed") : Tr("Выполнено", "Completed"));
             DockPanel.SetDock(state, Dock.Right);
             var footer = new DockPanel { LastChildFill = false, Margin = new(0, 8, 0, 0), Children = { state } };
             if (log != null)
@@ -963,12 +1014,12 @@ public partial class MainWindow
 
     static void ShowExpandState(ToolRow row, bool open)
     {
-        row.Expand.Content = open ? Glyphs.ChevronDown : Glyphs.ChevronRight;
         var hint = row.Name == WebResearch.Name
             ? open ? Tr("Скрыть источники", "Hide sources") : Tr("Показать источники", "Show sources")
             : open ? Tr("Скрыть параметры и результат", "Hide parameters and result") : Tr("Показать параметры и результат", "Show parameters and result");
-        row.Expand.ToolTip = hint;
-        AutomationProperties.SetName(row.Expand, hint);
+        row.Expand.ToolTip = row.CommandText ?? hint;
+        AutomationProperties.SetName(row.Expand, row.Subject is TextBlock subject ? row.Label.Text + " " + subject.Text : row.Label.Text);
+        AutomationProperties.SetHelpText(row.Expand, hint);
     }
 
     void FinishTurn()
@@ -981,8 +1032,9 @@ public partial class MainWindow
     void MarkUnfinishedToolRows()
     {
         _chatView.PendingPlan = null;
-        foreach (var row in _chatView.ToolRows.Values.Where(r => r.Output == null || r.Name == "exec_command" && ShellTools.Sessions.RunningId(r.Output) != null))
-            CompleteToolRow(row, Tr("Выполнение прервано.", "Task interrupted."), isError: true);
+        foreach (var rows in _chatView.ToolRows.Values)
+            if (rows[0].Output == null || rows[0].Name == "exec_command" && ShellTools.Sessions.RunningId(rows[0].Output) != null)
+                CompleteToolRows(rows, Tr("Выполнение прервано.", "Task interrupted."), isError: true);
     }
 
     static string OneLine(string? value) => Shorten((value ?? "").Replace("\r", "").Replace("\n", " ⏎ ").Trim(), 70);
@@ -1021,12 +1073,7 @@ public partial class MainWindow
                     var text = AgentRunner.ExtractText(m["content"])?.Trim() ?? "";
                     if (m["tool_calls"] is JsonArray { Count: > 0 } calls)
                     {
-                        if (text.Length > 0)
-                        {
-                            var content = ProgressText(text, Tr("Промежуточное сообщение", "Interim message"));
-                            content.SetValue(SearchMessageProperty, start + i);
-                            AddProgressItem(content);
-                        }
+                        ShowInterimText(text, start + i);
                         var results = messages.Skip(i + 1).TakeWhile(next => JsonUtil.Str(next["role"]) == "tool").ToArray();
                         foreach (var call in calls.OfType<JsonObject>())
                         {
@@ -1045,11 +1092,10 @@ public partial class MainWindow
                                 if (result != null) CompletePlan(id, arguments, output, isError);
                                 continue;
                             }
-                            var row = AddToolRow(id, name, arguments, JsonUtil.Str(meta?["completed_command"]));
+                            var rows = AddToolRows(id, name, arguments, JsonUtil.Str(meta?["completed_command"]));
                             if (result == null) continue;
-                            bool warning = name == "local_batch" && ToolRegistry.IsPartialBatch(output) ||
-                                name is "exec_command" or "run_plugin" && ToolRegistry.CommandFailed(output);
-                            CompleteToolRow(row, output, isError, warning, AgentRunner.DiffOf(result),
+                            bool warning = ToolRegistry.IsWarningOutput(name, output);
+                            CompleteToolRows(rows, output, isError, warning, AgentRunner.DiffOf(result),
                                 AgentRunner.FileChangeOf(result), AgentRunner.FileChangeUndone(result));
                             foreach (var (change, undone) in AgentRunner.PatchChangesOf(result))
                                 NoteProduced(change.Path, FileChanges.NetDiff(_toolContext, change), change.Created, change, undone);
@@ -1058,11 +1104,7 @@ public partial class MainWindow
                     }
                     var elapsed = AgentRunner.ElapsedOf(m);
                     if (AgentRunner.ReviewOf(m) != null)
-                    {
-                        var content = ProgressText(text, Tr("Промежуточное сообщение", "Interim message"));
-                        content.SetValue(SearchMessageProperty, start + i);
-                        AddProgressItem(content);
-                    }
+                        ShowInterimText(text, start + i);
                     else if (text.Length > 0 || elapsed != null)
                     {
                         ShowFinalAnswer(text, elapsed, sentAt, AgentRunner.NextActionsOf(m));
@@ -1143,7 +1185,7 @@ public partial class MainWindow
             ChatStickyTitle.IsActive = true;
             UpdateStickyClip();
         }
-        if (_stickyPlanPlaceholder != null || progress.Plan?.View is not { Parent: Panel parent } plan) return;
+        if (_stickyPlanPlaceholder != null || progress.Plan is not { Parent: Panel parent } plan) return;
         _stickyPlanPlaceholder = new() { Margin = plan.Margin };
         _stickyPlanPlaceholder.SetBinding(HeightProperty, new Binding(nameof(ActualHeight)) { Source = plan });
         int at = parent.Children.IndexOf(plan);

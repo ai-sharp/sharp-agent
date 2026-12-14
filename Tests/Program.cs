@@ -32,12 +32,16 @@ RequestComponents();
 ResearchLabels();
 await ToolExpansionAsync(root);
 await RepeatedInspectionAsync(root);
+await RepeatedActionsAsync(root);
+await ParallelAndCachedReadsAsync(root);
+await ChatIsolationAsync(root);
 await WebResearchChecks.RunAsync(root);
 await SavedOutputsAsync(root);
 await CodexWorkflowAsync(root);
 await BackgroundCompactionAsync(root);
 await ProtectedContextAsync(root);
 await ConcurrentTaskAccessAsync(root);
+await ParallelWorkspacesAsync(root);
 await ContextBenchmarkAsync(root);
 await LocalWorkflowsAsync(root);
 await WatcherAsync(root);
@@ -220,11 +224,43 @@ static async Task DelegatedStepsAsync(string root)
     using var provider = new SubagentProvider();
     var context = new ToolContext { WorkingDirectory = root, AppFolder = Path.Combine(root, "subagent-data") };
     var agent = new AgentRunner(new ToolRegistry(context), new ChatStore(Path.Combine(root, "subagent-history"), root))
-        { Api = provider, IsTemporary = true, UseSubagents = true };
+        { Api = provider, IsTemporary = true, UseSubagents = true, ReasoningEffort = "high" };
+    var efforts = new List<string?>();
+    agent.SubagentChanged += update => efforts.Add(update.Effort);
     await agent.RunAsync("Use a subagent to review fixture paths.", [], "fake", default);
+    Check(efforts.Count > 0 && efforts.All(effort => effort == "high"), "worker UI keeps the parent's effort");
     Check(provider.WorkerCalls == 7 && !agent.CanContinue && agent.History.Any(message =>
         AgentRunner.Role(message) == "tool" && message["content"]?.ToString().Contains("All fixture paths checked.") == true),
         "delegated work completes beyond the old step cap");
+    using var spoken = new VoiceDelegationProvider();
+    agent.NewChat();
+    agent.Api = spoken;
+    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+    const string brief = "Поручи двум субагентам: первому проверить файлы, второму изучить тесты.";
+    await agent.RunAsync(brief, [], "fake", timeout.Token, useSelectedModel: true, fromVoice: true);
+    Check(spoken.Workers == 2 && spoken.ParentCalls == 1 && agent.VoiceRequest && agent.LastAnswerText() == "Готово." &&
+        agent.History.Count(message => AgentRunner.Role(message) == "tool") == 1 &&
+        agent.Totals().Requests == 3, "two spoken inspections start together, then the parent sees both results without another delegation step");
+    using var disabled = new InspectionProvider();
+    agent.Api = disabled;
+    agent.UseSubagents = false;
+    await agent.RunAsync(brief, [], "fake", default, fromVoice: true);
+    Check(disabled.Calls == 1 && !disabled.Tools.Contains("delegate_tasks"), "spoken requests respect disabled delegation");
+    agent.UseSubagents = agent.FastMode = true;
+    foreach (var request in new[] { "Проверь проект без субагентов.", "Не запускай двух саб агентов, сам найди ошибки в тестах и коде проекта.",
+        "Не нужно передавать задачу субагентам, сам изучи все файлы и представь краткий отчёт." })
+    {
+        await agent.RunAsync(request, [], "fake", default, fromVoice: true);
+        Check(!disabled.Tools.Contains("delegate_tasks"), "a spoken opt-out also applies in fast mode");
+    }
+    int calls = disabled.Calls;
+    await agent.RunAsync("pwd", [], "fake", default, useSelectedModel: true, fromVoice: true);
+    Check(disabled.Calls == calls && agent.LastAnswerText() == root, "an exact local work request skips the model");
+    agent.NewChat();
+    await agent.SetWorkModeAsync(false);
+    await agent.RunAsync(brief, [], "fake", default, fromVoice: true);
+    Check(disabled.Calls == calls + 1 && !disabled.Tools.Contains("delegate_tasks") && !disabled.Input.Contains(root),
+        "voice does not start a work agent in chat mode");
 }
 
 static async Task ChatTitlesAsync(string root)
@@ -393,6 +429,12 @@ static async Task CodexWorkflowAsync(string root)
     var finished = await registry.ExecuteAsync("exec_command", pollArgs,
         _ => throw new InvalidOperationException("Polling must not ask for command approval"), default);
     Check(CommandLog.ResultOf(finished.Output) == "код 0" && finished.Output.Contains("finished"), "one poll waits locally for the final result");
+    var batch = await registry.ExecuteAsync("exec_command", """{"commands":["Write-Output alpha","Write-Output beta; exit 2"]}""",
+        _ => Task.FromResult(true), default);
+    Check(CommandLog.BatchResults(batch.Output, 2) is [var firstPart, var secondPart] &&
+        !ToolRegistry.CommandFailed(firstPart) && firstPart.Contains("alpha") && !firstPart.Contains("beta") &&
+        ToolRegistry.CommandFailed(secondPart) && secondPart.Contains("beta") && CommandLog.BatchResults(batch.Output, 3) == null,
+        "parallel rows keep their own output and exit status and reject incomplete batches");
     var submitted = JsonNode.Parse("""
         [{"id":"first","function":{"name":"exec_command","arguments":{"command":"Start-Sleep -Milliseconds 700; Write-Output first-finished","yield_ms":100}}},
          {"id":"second","function":{"name":"exec_command","arguments":"{\"command\":\"Write-Output second-finished\",\"yield_ms\":100}"}}]
@@ -500,7 +542,10 @@ static async Task RepeatedInspectionAsync(string root)
     Check(!init.IsError && !init.IsWarning && Directory.Exists(Path.Combine(work, ".git")), "a local Git fixture is initialized");
     using var watcher = context.ProjectWatcher;
     watcher.Watch(context);
-    using var provider = new InspectionProvider();
+    const string inspect = """{"command":"git status --short; git diff --stat; git diff -- App.xaml"}""";
+    using var provider = new InspectionProvider(("exec_command", inspect), ("exec_command", inspect.Replace("; ", ";  ")),
+        (PatchTool.Name, """{"patch":"*** Begin Patch\n*** Update File: App.xaml\n@@\n-FontFamily=Before\n+FontFamily=After\n*** End Patch"}"""),
+        ("exec_command", inspect));
     var agent = new AgentRunner(registry, new ChatStore(Path.Combine(data, "chats"), context.LogsFolder!))
         { Api = provider, AutoChatTitles = false };
     var checks = new List<string>();
@@ -511,6 +556,152 @@ static async Task RepeatedInspectionAsync(string root)
     await agent.RunAsync("Измени шрифт в App.xaml и проверь изменения Git. Без сборки и тестов.", [], "fake", default);
     Check(provider.Calls == 5 && checks.Count == 2 && !checks[0].Contains("+FontFamily=After") && checks[1].Contains("+FontFamily=After"),
         $"identical Git inspections run once until the file is changed, got {provider.Calls} requests, {checks.Count} checks:\n{string.Join("\n\n", checks)}");
+}
+
+static async Task RepeatedActionsAsync(string root)
+{
+    var work = Path.Combine(root, "action-reuse");
+    var data = Path.Combine(root, "action-reuse-data");
+    Put(Path.Combine(work, "note.txt"), "before");
+    var context = new ToolContext { WorkingDirectory = work, AppFolder = data };
+    using var watcher = context.ProjectWatcher;
+    watcher.Watch(context);
+    var store = new ChatStore(Path.Combine(data, "chats"), data);
+    const string search = """{"pattern":"*.txt","recursive":true}""";
+    var read = LocalBatch("read", """{"path":"note.txt","limit":60}""");
+    var ranges = LocalBatch("ranges", """{"files":[{"path":"note.txt"}]}""");
+    using var provider = new InspectionProvider(("search_files", search), ("search_files", """{"recursive":true,"pattern":"*.txt"}"""),
+        ("local_batch", read), ("local_batch", ranges), ("local_batch", read.Replace("]}", ",null]}")),
+        (PatchTool.Name, """{"patch":"*** Begin Patch\n*** Add File: more.txt\n+after\n*** End Patch"}"""), ("search_files", search));
+    var registry = new ToolRegistry(context);
+    var agent = new AgentRunner(registry, store) { Api = provider, IsTemporary = true };
+    var actions = new List<ToolResultEvent>();
+    agent.ToolCallFinished += actions.Add;
+    await agent.RunAsync("Inspect my files and add more.txt.", [], "fake", default);
+    Check(actions.Where(item => item.Name == "search_files").ToArray() is [var first, var last] &&
+        !first.Output.Contains("more.txt") && last.Output.Contains("more.txt") &&
+        agent.History.Count(message => JsonUtil.Bool(message["meta"]?["action_reused"]) == true) == 1,
+        "equivalent searches reuse a watched result until a workspace edit");
+    Check(actions.Where(item => item.Name == "local_batch").ToArray() is [{ IsError: false }, { IsError: false }, { IsError: true }] &&
+        SharpAgent.MainWindow.BatchSummary(JsonUtil.ParseObject(read))?.Contains("note.txt") == true,
+        "read, ranges and malformed batches are distinct and the heading names the file");
+    var batch = await registry.ExecuteAsync("local_batch", """
+        {"operations":[{"name":"read","arguments":{"path":"note.txt","limit":1}},
+                       {"name":"read","arguments":{"limit":1,"path":"note.txt"}},
+                       {"name":"read","arguments":{"path":"more.txt","limit":1}}]}
+        """, null, default);
+    Check(!batch.IsError && batch.Output.Split("before").Length == 2 && batch.Output.Contains("after"),
+        "a repeated operation only contributes one result and distinct reads still run");
+    Put(Path.Combine(work, "Sample.csproj"), "<Project />");
+    using var edit = new InspectionProvider((PatchTool.Name, """{"patch":"*** Begin Patch\n*** Add File: Sample.cs\n+class Sample {}\n*** End Patch"}"""))
+        { Draft = "DraftUnderReview" };
+    agent.Api = edit;
+    agent.ConfirmAsync = request => Task.FromResult(request.Subject.Contains("Sample.cs"));
+    await agent.RunAsync("Измени Sample.cs и запусти тесты.", [], "fake", default);
+    Check(edit.Calls == 3 && actions.Count(item => item.Name == "exec_command" && item.IsError) == 1 &&
+        agent.LastAnswerText()?.Contains("not_verified") == true, "one declined build, no second recipe and no unverified success");
+    using var explain = new InspectionProvider();
+    agent.Api = explain;
+    await agent.RunAsync("Explain this change, do not run tests.", [], "fake", default);
+    Check(explain.Calls == 1 && agent.LastAnswerText() == "Verified.", "negative instructions must not request tests");
+    Check(!explain.Input.Contains("pre-completion check") && !explain.Input.Contains("DraftUnderReview"),
+        "past checks and drafts do not become new instructions");
+    var invalid = ("enable_tools", """{"tool":"search_files","group":"files"}""");
+    var reordered = ("enable_tools", """{"group":"files","tool":"search_files"}""");
+    using var loop = new InspectionProvider(invalid, reordered, invalid, reordered);
+    agent.Api = loop;
+    await agent.RunAsync("Choose tools for an investigation.", [], "fake", default);
+    Check(loop.Calls == 4 && agent.History[^5]["content"]?.ToString().Contains(AgentRunner.RepeatReply) == true &&
+        AgentRunner.StopReasonOf(agent.History[^1].AsObject()) != null, "identical failed actions warn on the second attempt and cannot loop forever");
+}
+
+static async Task ParallelAndCachedReadsAsync(string root)
+{
+    var work = Path.Combine(root, "parallel");
+    var data = Path.Combine(root, "parallel-data");
+    foreach (var name in new[] { "a", "b", "c" }) Put(Path.Combine(work, name + ".txt"), "value-" + name);
+    var context = new ToolContext { WorkingDirectory = work, AppFolder = data, LogsFolder = Path.Combine(data, "logs") };
+    using var watcher = context.ProjectWatcher;
+    watcher.Watch(context);
+    var agent = new AgentRunner(new ToolRegistry(context), new ChatStore(data, context.LogsFolder)) { IsTemporary = true };
+    var results = new List<ToolResultEvent>();
+    agent.ToolCallFinished += results.Add;
+    const string patch = """{"patch":"*** Begin Patch\n*** Update File: a.txt\n@@\n-value-a\n+changed\n*** End Patch"}""";
+    const string a = """{"command":"Get-Content -LiteralPath 'a.txt' -TotalCount 1"}""";
+    const string b = """{"command":"Get-Content -LiteralPath 'b.txt' -TotalCount 1"}""";
+    using var commands = new InspectionProvider(("exec_command", a), ("exec_command", b), ("exec_command", a),
+        ("apply_patch", patch), ("exec_command", a)) { Group = 5 };
+    agent.Api = commands;
+    var both = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    int approvals = 0;
+    agent.ConfirmAsync = async _ =>
+    {
+        if (++approvals == 2) both.TrySetResult();
+        await both.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        return true;
+    };
+    await agent.RunAsync("Read then edit the file. No tests.", [], "fake", default);
+    Check(approvals == 4 && results is [var first, var second, { Name: "apply_patch" }, var last] &&
+        first.Output.Contains("value-a") && second.Output.Contains("value-b") && last.Output.Contains("changed"),
+        "parallel inspections deduplicate, keep their permissions and stop at a write barrier");
+    agent.ConfirmAsync = null;
+    results.Clear();
+    const string pair = """{"operations":[{"name":"read","arguments":{"path":"a.txt"}},{"name":"read","arguments":{"path":"b.txt"}}]}""";
+    const string file = """{"path":"b.txt"}""";
+    using var reads = new InspectionProvider(("local_batch", pair), ("local_batch", pair.Replace("a.txt", "c.txt")),
+        ("get_file_info", file), ("get_file_info", file));
+    agent.Api = reads;
+    await agent.RunAsync("Inspect these items.", [], "fake", default);
+    Check(results.Count == 3 && results[0].Output.Contains("value-b") && !results[1].Output.Contains("value-b") &&
+        results[1].Output.Contains("value-c"), "overlapping batches and repeated file metadata reuse prior evidence");
+    results.Clear();
+    using var stale = new InspectionProvider(("local_batch", pair), ("apply_patch", patch.Replace("-value-a", "-changed").Replace("+changed", "+new")));
+    agent.Api = stale;
+    await agent.RunAsync("Read and update. No tests.", [], "fake", default);
+    Check(stale.Input.Contains("changed after this read"), "even short stale reads carry a warning");
+    results.Clear();
+    var error = ("exec_command", """{"command":"exit 1","shell":"cmd"}""");
+    using var loop = new InspectionProvider(error, error, error, error, error);
+    agent.Api = loop;
+    await agent.RunAsync("Check the exit code.", [], "fake", default);
+    Check(loop.Calls == 4 && results.Count == 4 && results[1].Output.Contains(AgentRunner.RepeatReply) &&
+        AgentRunner.StopReasonOf(agent.History[^1].AsObject()) != null, "different log IDs do not conceal a failed command loop");
+}
+
+static async Task ChatIsolationAsync(string root)
+{
+    var work = Path.Combine(root, "hidden-work");
+    var data = Path.Combine(root, "chat-data");
+    Put(Path.Combine(work, "note.txt"), "private-work-marker");
+    var context = new ToolContext { WorkingDirectory = work, AppFolder = data, SandboxRoot = work };
+    var registry = new ToolRegistry(context);
+    Check(!registry.Definitions.ToJsonString().Contains("git_status"), "sandbox does not offer unavailable Git operations");
+    var agent = new AgentRunner(registry, new ChatStore(data, data)) { IsTemporary = true };
+    await agent.SetWorkModeAsync(false);
+    using var chat = new InspectionProvider(("list_directory", "{}"), ("local_batch", LocalBatch("read", """{"path":"note.txt"}""")),
+        ("apply_patch", """{"patch":"*** Begin Patch\n*** Add File: forbidden.txt\n+bad\n*** End Patch"}"""));
+    agent.Api = chat;
+    await agent.RunAsync("pwd", [], "fake", default);
+    Check(chat.Calls == 4 && !chat.Input.Contains("hidden-work") && !chat.Input.Contains("private-work-marker") &&
+        !chat.Tools.Contains("local_batch") && !File.Exists(context.Resolve("forbidden.txt")),
+        "chat ignores workspace routes and rejects unadvertised tools");
+    var selected = context.Resolve("selected.txt");
+    Put(selected, "attached-marker");
+    using var attached = new InspectionProvider(("local_batch", LocalBatch("read", new JsonObject { ["path"] = selected }.ToJsonString())),
+        ("local_batch", LocalBatch("read", new JsonObject { ["path"] = context.Resolve("note.txt") }.ToJsonString())));
+    agent.Api = attached;
+    await agent.RunAsync("Read this.", [Attachment.FromPath(selected)!], "fake", default);
+    Check(attached.Input.Contains("attached-marker") && !attached.Input.Contains("private-work-marker") &&
+        !attached.Tools.Contains("diagnostics") && !attached.Tools.Contains("duplicates"),
+        "explicit chat attachments do not grant access to neighbouring files");
+    using var title = new TitleProvider(Task.FromResult(new ChatResult(new JsonObject { ["content"] = "Диалог" }, "stop", null, null)));
+    var saved = new AgentRunner(registry, new ChatStore(Path.Combine(data, "chats"), data)) { Api = title };
+    await saved.SetWorkModeAsync(false);
+    await saved.RunAsync("Что такое рабочая папка?", [], "fake", default);
+    var operations = AgentProgressManager.Last(context, saved.ChatPath)!.Operations;
+    Check(saved.Title == "Диалог" && operations.Count(o => o.Model != null) == 2 &&
+        operations.Single(o => o.Name == "response") is { Attempts: 1, FirstOutputMs: >= 0, Input.Project: 0 },
+        "saved chat counts the automatic title separately, measures first output and excludes workspace context");
 }
 
 static async Task SavedOutputsAsync(string root)
@@ -674,6 +865,50 @@ static async Task ConcurrentTaskAccessAsync(string root)
     try { await access.AcquireExclusiveAsync(stop.Token); }
     finally { exclusive.SetResult(); }
     Check(await extra, "an extra task can read concurrently but cannot write while the primary task has exclusive access");
+}
+
+static async Task ParallelWorkspacesAsync(string root)
+{
+    var projects = Directory.CreateDirectory(Path.Combine(root, "parallel-projects")).FullName;
+    var one = Directory.CreateDirectory(Path.Combine(projects, "neosync")).FullName;
+    var two = Directory.CreateDirectory(Path.Combine(projects, "second")).FullName;
+    var store = new ChatStore(Path.Combine(root, "workspace-chats"), root);
+    var state = new UiState();
+    var context = new ToolContext { WorkingDirectory = one, SandboxRoot = projects, AppFolder = Path.Combine(root, "private") };
+    var first = new AgentRunner(new ToolRegistry(context), store);
+    var pending = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var resume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    async Task Work(AgentRunner agent, string content)
+    {
+        using var access = agent.Context.FileAccess.Begin();
+        await agent.RunAsync("pwd", [], "", default);
+        if (agent == first)
+        {
+            pending.SetResult();
+            await resume.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        }
+        var patch = new JsonObject { ["patch"] = $"*** Begin Patch\n*** Add File: result.txt\n+{content}\n*** End Patch" };
+        var result = await new ToolRegistry(agent.Context).ExecuteAsync(PatchTool.Name, patch.ToJsonString(), _ => Task.FromResult(true), default);
+        Check(!result.IsError, "independent chat writes succeed");
+    }
+    var active = Work(first, "one");
+    await pending.Task.WaitAsync(TimeSpan.FromSeconds(10));
+    var second = new AgentRunner(new ToolRegistry(context.ForChat()), store);
+    second.Context.WorkingDirectory = two;
+    var other = Work(second, "two");
+    resume.SetResult();
+    await Task.WhenAll(active, other);
+    Check(first.LastAnswerText() == one && second.LastAnswerText() == two &&
+        File.ReadAllText(Path.Combine(one, "result.txt")).Trim() == "one" && File.ReadAllText(Path.Combine(two, "result.txt")).Trim() == "two",
+        "concurrent chats resolve identical relative paths in their own folders");
+    Check(first.Context.FileAccess == second.Context.FileAccess && second.Context.SandboxRoot == projects,
+        "isolated workspaces retain shared write protection and sandbox rules");
+    state.RememberChatFolder(first);
+    state.RememberChatFolder(second);
+    await second.OpenAsync(first.ChatPath!);
+    Check(state.RestoreChatFolder(second) && second.Context.WorkingDirectory == one, "a reopened chat restores its own directory");
+    second.Context.SandboxRoot = second.Context.WorkingDirectory = two;
+    Check(!state.RestoreChatFolder(second) && second.Context.WorkingDirectory == two, "sandbox overrides a saved workspace");
 }
 
 static async Task ProtectedContextAsync(string root)
@@ -951,6 +1186,12 @@ static void WorkspaceMentions(string root)
 
 static void VoiceReplies()
 {
+    var random = new Random(21);
+    var reference = Enumerable.Range(0, 8000).Select(_ => random.NextSingle() - 0.5f).ToArray();
+    var voice = Enumerable.Range(0, 800).Select(i => 0.05f * MathF.Sin(i * 0.1f)).ToArray();
+    var microphone = voice.Select((sample, i) => sample + reference[3200 + i] * 0.7f).ToArray();
+    TalkAudio.RemoveEcho(microphone, reference, 4800);
+    Check(microphone.Zip(voice, (a, b) => Math.Abs(a - b)).Max() < 0.02f, "echo removal preserves simultaneous speech");
     var connection = new VoiceEffort();
     var capabilities = VoiceEffort.CatalogModes(new JsonObject
     {
@@ -982,6 +1223,17 @@ static void VoiceReplies()
         !SharpAgent.MainWindow.CanRetryTalk(new ApiException("Invalid key", System.Net.HttpStatusCode.Unauthorized)),
         "a temporary provider error inside HTTP 200 can retry without treating invalid credentials as transient");
     var talk = new SharpAgent.MainWindow.TalkSpeech();
+    var rapid = new SharpAgent.MainWindow.TalkSpeech(ReplyLanguage.Russian);
+    rapid.Push("SAY\nВсе четыре задачи завершились. ", false);
+    Check(rapid.Lines.Reader.TryRead(out var sentence) && sentence == "Все четыре задачи завершились.",
+        "a complete short sentence starts playing without waiting for the next one");
+    rapid.Finish(sentence!, ReplyLanguage.Russian);
+    Check(!rapid.Lines.Reader.TryPeek(out _), "end of stream never repeats the early sentence");
+    Check(TalkWords.Summary("**Все проверки прошли.** Подробности ниже.", ReplyLanguage.Russian) == "Все проверки прошли." &&
+        TalkWords.Summary("Пароль для доступа скрыт.", ReplyLanguage.Russian) == null &&
+        TalkWords.Summary("Token has been reset.", ReplyLanguage.English) == null &&
+        TalkWords.SpokenReply("https://example:example@localhost\n.env\nauth/example.txt\nГотово.") == "Готово." &&
+        TalkWords.Summary(@"Файл C:\app\file.txt изменён.", ReplyLanguage.Russian) == null, "spoken summary skips sensitive lines and paths");
     const string first = "Привет. Я могу подробно рассказать про устройство проекта.", tail = "Начнём с главного модуля.";
     talk.Push("SA", false);
     talk.Push("Y\nПривет. ", false);
@@ -1010,6 +1262,28 @@ static void VoiceReplies()
 
 static async Task VoiceScriptsAsync()
 {
+    Check(TalkWords.Route("Запусти тесты проекта") == VoiceRoute.Work &&
+        TalkWords.Route("Передай в чат проверку сборки") == VoiceRoute.Chat &&
+        TalkWords.Route("Как запустить субагента?") == VoiceRoute.Conversation &&
+        TalkWords.Route("Не передавай субагенту исходники") == VoiceRoute.Conversation &&
+        TalkWords.Route("Передай в чат всё, что мы обсуждали") == VoiceRoute.Conversation,
+        "only standalone direct requests skip voice routing");
+    Check(TalkWords.Assignments(TalkWords.Normalize("Поручи саб агенту проверить проект")) is ["проверить проект"] &&
+        TalkWords.Assignments("Ask a sub-agent to review the code") is ["to review the code"] &&
+        TalkWords.Assignments("Попроси субагента найти ошибки") is ["найти ошибки"] &&
+        TalkWords.Assignments("Дай задание двум субагентам, первому сравнить файлы и второму изучить код") is ["сравнить файлы", "изучить код"] &&
+        TalkWords.Assignments("Поручи субагенту изменить проект").Length == 0 &&
+        TalkWords.Assignments("Поручи субагенту проверить это").Length == 0,
+        "clear read-only requests can be delegated immediately and references need context");
+    string[] choices = ["Один", "Два"];
+    Check(TalkWords.Choice("Выбираю второй вариант.", choices) == "Два" && TalkWords.Choice("Option one", choices) == "Один" &&
+        TalkWords.Choice("Вариант три", choices) == null && TalkWords.Choice("Да", choices) == null &&
+        TalkWords.Choice("Вариант два или один?", choices) == null && TalkWords.Choice("Второй вариант?", choices) == null,
+        "only an explicit single choice answers a clarification");
+    Check(TalkWords.EndConversation().IsMatch("Закончи разговор.") && TalkWords.EndConversation().IsMatch("Выключи микрофон") &&
+        !TalkWords.EndConversation().IsMatch("Как завершить разговор?") && !TalkWords.EndConversation().IsMatch("Останови задачу") &&
+        !TalkWords.IsTaskStop("Заверши разговор") && TalkWords.IsStop("Стоп") && !TalkWords.IsTaskStop("Стоп"),
+        "stopping speech, the conversation and the active task are separate commands");
     Check(TalkWords.IsTaskStop("Останови задачу текущую!") && TalkWords.IsTaskStop("Пожалуйста, заверши текущую задачу") &&
         TalkWords.IsTaskStop("Заверши или останови задачу текущую") && TalkWords.IsTaskStop("Could you cancel the current task?") &&
         !TalkWords.IsTaskStop("Как остановить текущую задачу?") && !TalkWords.IsTaskStop("Заверши сборку") && !TalkWords.IsTaskStop("Секунду"),
@@ -1084,6 +1358,11 @@ static async Task VoiceScriptsAsync()
         SharpAgent.MainWindow.TalkTaskText(followUp, earlier, "2, 4", ReplyLanguage.Russian) == null,
         "standalone tasks stay verbatim and invalid references never submit partial context");
     var script = new VoiceScript();
+    Check(script.Reply("Сколько субагентов работает?", ReplyLanguage.Russian) is { Question: VoiceQuestion.Workers } &&
+        script.Reply("Что в очереди?", ReplyLanguage.Russian) is { Question: VoiceQuestion.Queue } &&
+        script.Reply("Озвучь результат задачи", ReplyLanguage.Russian) is { Question: VoiceQuestion.Result } &&
+        script.Reply("How many subagents are running?", ReplyLanguage.English) is { Question: VoiceQuestion.Workers } &&
+        script.Reply("Что в очереди и запусти тесты", ReplyLanguage.Russian) == null, "simple voice status questions stay local");
     var greeting = script.Reply("Ну, ПРИВЕТ !", ReplyLanguage.Russian);
     Check(greeting != null && script.Reply("Привет-привет!", ReplyLanguage.Russian) is { } next && next != greeting &&
         script.Reply("Здравствуйте!", ReplyLanguage.Russian) != null,
@@ -1282,7 +1561,8 @@ static async Task AppUpdateResumeAsync(string root)
     };
     var installed = new Version(1, 9, 2);
     var expected = AppUpdates.FindRelease(release, installed);
-    Check(expected is { DownloadUrl: "https://github.com/Flugih/sharp-agent/releases/download/v2.0.0/SharpAgent-Setup.exe" } &&
+    Check(AppUpdates.LatestUrl == "https://api.github.com/repos/ai-sharp/sharp-agent/releases/latest" &&
+        expected is { DownloadUrl: "https://github.com/ai-sharp/sharp-agent/releases/download/v2.0.0/SharpAgent-Setup.exe" } &&
         AppUpdates.FindRelease(release, new Version(2, 0, 0)) == null, "updates require a newer release and use the fixed repository URL");
     release["prerelease"] = true;
     Check(AppUpdates.FindRelease(release, installed) == null, "prerelease installers are excluded from automatic updates");
@@ -1454,26 +1734,30 @@ sealed class DownloadHandler(Func<HttpRequestMessage, HttpResponseMessage> respo
         Task.FromResult(respond(request));
 }
 
-sealed class InspectionProvider : IChatProvider
+sealed class InspectionProvider(params (string Name, string Arguments)[] steps) : IChatProvider
 {
     public int Calls { get; private set; }
+    public int Group { get; init; } = 1;
+    public string Draft { get; init; } = "Verified.";
+    public string Input { get; private set; } = "";
+    public string Tools { get; private set; } = "";
     public Task<List<ModelInfo>> ListModelsAsync(CancellationToken ct) => Task.FromResult<List<ModelInfo>>([]);
     public Task<ChatResult> CompleteAsync(string model, IReadOnlyList<JsonNode> messages, JsonArray? tools, int? maxTokens, string? effort,
         Action<string?, bool> reportText, Action<ModelProgress> reportProgress, CancellationToken ct, bool callTools = true, Action<int, int>? retrying = null)
     {
-        if (++Calls >= 5) return Task.FromResult(new ChatResult(new JsonObject { ["content"] = "Verified." }, "stop", null, null));
-        var command = Calls == 2 ? "git status --short;  git diff --stat; git diff -- App.xaml" : "git status --short; git diff --stat; git diff -- App.xaml";
-        var args = Calls == 3
-            ? new JsonObject { ["patch"] = "*** Begin Patch\n*** Update File: App.xaml\n@@\n-FontFamily=Before\n+FontFamily=After\n*** End Patch" }
-            : new JsonObject { ["command"] = command };
-        return Task.FromResult(new ChatResult(new JsonObject
-        {
-            ["tool_calls"] = new JsonArray(new JsonObject
+        Input = string.Join("\n", messages.Select(m => m["content"]?.ToString()));
+        Tools = tools?.ToJsonString() ?? "";
+        var start = Calls++ * Group;
+        if (start >= steps.Length) return Task.FromResult(new ChatResult(new JsonObject
+            { ["content"] = Calls == 2 ? Draft : "Verified." }, "stop", null, null));
+        var calls = new JsonArray();
+        foreach (var (name, arguments) in steps.Skip(start).Take(Group))
+            calls.Add(new JsonObject
             {
-                ["id"] = $"inspection_{Calls}", ["function"] = new JsonObject
-                    { ["name"] = Calls == 3 ? PatchTool.Name : "exec_command", ["arguments"] = args.ToJsonString() },
-            }),
-        }, "tool_calls", null, null));
+                ["id"] = $"inspection_{start + calls.Count}", ["function"] = new JsonObject
+                    { ["name"] = name, ["arguments"] = arguments },
+            });
+        return Task.FromResult(new ChatResult(new JsonObject { ["tool_calls"] = calls }, "tool_calls", null, null));
     }
     public void Dispose() { }
 }
@@ -1528,6 +1812,7 @@ sealed class TitleProvider(Task<ChatResult> title, string answer = "Ответ")
         if (callTools)
         {
             ReplyPrompt = messages[0]["content"]?.ToString();
+            reportText(answer, false);
             return Task.FromResult(new ChatResult(new JsonObject { ["content"] = answer }, "stop", null, null));
         }
         TitleCalls++;
@@ -1547,6 +1832,7 @@ sealed class SubagentProvider : IChatProvider
     public Task<ChatResult> CompleteAsync(string model, IReadOnlyList<JsonNode> messages, JsonArray? tools, int? maxTokens, string? effort,
         Action<string?, bool> reportText, Action<ModelProgress> reportProgress, CancellationToken ct, bool callTools = true, Action<int, int>? retrying = null)
     {
+        if (effort != "high") throw new InvalidOperationException("Parent effort did not reach the worker.");
         if (messages.Any(message => AgentRunner.Role(message) == "user" &&
             AgentRunner.ExtractText(message["content"])?.Contains("Assignment from the main agent:", StringComparison.Ordinal) == true))
             return ++WorkerCalls <= 6 ? Call($"read-{WorkerCalls}", "get_file_info", new() { ["path"] = $"fixture-{WorkerCalls}" }) :
@@ -1562,6 +1848,37 @@ sealed class SubagentProvider : IChatProvider
                 ["function"] = new JsonObject { ["name"] = name, ["arguments"] = args.ToJsonString() } }),
         }, "tool_calls", null, null));
     }
+    public void Dispose() { }
+}
+
+sealed class VoiceDelegationProvider : IChatProvider
+{
+    readonly TaskCompletionSource _both = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public int Workers, ParentCalls;
+    public Task<List<ModelInfo>> ListModelsAsync(CancellationToken ct) => throw new NotSupportedException();
+
+    public async Task<ChatResult> CompleteAsync(string model, IReadOnlyList<JsonNode> messages, JsonArray? tools, int? maxTokens, string? effort,
+        Action<string?, bool> reportText, Action<ModelProgress> reportProgress, CancellationToken ct, bool callTools = true, Action<int, int>? retrying = null)
+    {
+        var content = string.Join("\n", messages.Select(m => AgentRunner.ExtractText(m["content"])));
+        if (effort != "high" || tools!.ToJsonString().Contains("delegate_tasks")) throw new InvalidOperationException("Invalid worker settings");
+        string reply;
+        if (content.Contains("Поручи двум"))
+        {
+            ParentCalls++;
+            if (!content.Contains("Файлы готовы") || !content.Contains("Тесты изучены")) throw new InvalidOperationException("Missing worker result");
+            reply = "Готово.";
+        }
+        else
+        {
+            if (tools.ToJsonString().Contains("apply_patch")) throw new InvalidOperationException("Worker received write tools");
+            if (Interlocked.Increment(ref Workers) == 2) _both.TrySetResult();
+            await _both.Task.WaitAsync(ct);
+            reply = content.Contains("проверить файлы") ? "Файлы готовы" : "Тесты изучены";
+        }
+        return new(new JsonObject { ["content"] = reply }, "stop", new UsageInfo(10, 4), null);
+    }
+
     public void Dispose() { }
 }
 

@@ -28,12 +28,8 @@ public partial class MainWindow
         if (!window.IsVisible) window.Show();
         if (window.WindowState == WindowState.Minimized) window.WindowState = WindowState.Normal;
         window.Activate();
-        if (CurrentRun is { Activated: { } ready } run)
-        {
-            run.Activated = null;
-            ready.TrySetResult();
-            RenderChatList();
-        }
+        ResumeChatRequests();
+        RenderChatList();
         PlaceQuestion();
         if (window.Topmost) return;
         window.Topmost = true;

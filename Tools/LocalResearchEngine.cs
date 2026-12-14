@@ -18,31 +18,34 @@ internal static class LocalResearchEngine
     internal static bool Supports(string path) => Extensions.Contains(Path.GetExtension(path)) || ProjectSourceIndex.IsSource(path) ||
         Path.GetFileName(path) is "Dockerfile" or "Makefile" or "Jenkinsfile" or ".editorconfig" or ".gitignore" or ".gitattributes" or ".dockerignore";
 
-    internal static AgentTool Tool() => new()
+    internal static AgentTool Tool(bool inspectOnly = false) => new()
     {
         Name = Name,
-        Description = Tr("Локальный поиск по исходникам и документам с автоматическим обновлением индекса. inspect читает документ и распознаёт встроенные сканы Word без открытия окон. search находит фрагменты, duplicates ищет копии.",
+        Description = inspectOnly ? Tr("Чтение приложенного документа и встроенных сканов Word.", "Read an attached document or embedded Word scans.") :
+            Tr("Локальный поиск по исходникам и документам с автоматическим обновлением индекса. inspect читает документ и распознаёт встроенные сканы Word без открытия окон. search находит фрагменты, duplicates ищет копии.",
             "Local source and document search with automatic indexing. Use inspect to read a document and recognize embedded Word scans without opening windows. Use search for excerpts and duplicates to find copies."),
-        Parameters = Schema.Object(
-            new Prop("action", "string", "index, search, inspect, related, duplicates", true, ["index", "search", "inspect", "related", "duplicates"]),
-            new Prop("directory", "string", Tr("Папка проекта.", "Project directory.")),
-            new Prop("path", "string", Tr("Путь к документу.", "Document path.")),
-            new Prop("query", "string", Tr("Запрос полнотекстового поиска.", "Full-text query.")),
-            new Prop("limit", "integer", Tr("Предел результатов.", "Result limit.")),
+        Parameters = Schema.Object([
+            .. (inspectOnly ? new Prop[] { new("action", "string", "inspect", true, ["inspect"]) } :
+            [
+                new Prop("action", "string", "index, search, inspect, related, duplicates", true, ["index", "search", "inspect", "related", "duplicates"]),
+                new Prop("directory", "string", Tr("Папка проекта.", "Project directory.")),
+                new Prop("query", "string", Tr("Запрос полнотекстового поиска.", "Full-text query.")),
+                new Prop("limit", "integer", Tr("Предел результатов.", "Result limit.")),
+            ]),
+            new Prop("path", "string", Tr("Путь к документу.", "Document path."), inspectOnly),
             new Prop("image_start", "integer", Tr("inspect для Word: номер первого встроенного изображения, начиная с 1.", "Word inspect: first embedded image number, starting at 1.")),
             new Prop("image_count", "integer", Tr("inspect для Word: число изображений, до 8 для OCR или 4 для визуального просмотра.", "Word inspect: number of images, up to 8 for OCR or 4 for visual inspection.")),
-            new Prop("visual", "boolean", Tr("inspect для Word: передать выбранные изображения модели для проверки схем, таблиц и полей.", "Word inspect: send the selected images to the model to inspect diagrams, tables, or fields."))),
+            new Prop("visual", "boolean", Tr("inspect для Word: передать выбранные изображения модели для проверки схем, таблиц и полей.", "Word inspect: send the selected images to the model to inspect diagrams, tables, or fields."))]),
         Handler = ExecuteAsync,
     };
 
     static async Task<string> ExecuteAsync(ToolArgs args, ToolContext context, CancellationToken ct)
     {
         var action = args.Required("action");
-        string root = PathHelper.FinalPath(context.Resolve(args.Optional("directory")));
         if (action == "inspect")
         {
             var path = context.Resolve(args.Required("path"));
-            var directory = Path.GetDirectoryName(path) ?? root;
+            var directory = Path.GetDirectoryName(path) ?? throw new ToolException("Не указан путь к документу.");
             var file = Checked(context, directory, Path.GetFileName(path));
             var doc = Extract(file.FullName, ct);
             bool selectImages = args.Optional("image_start") != null || args.Optional("image_count") != null || args.Bool("visual");
@@ -56,6 +59,7 @@ internal static class LocalResearchEngine
             return Tr($"Документ: {path}\nСтатус: {doc.Status}\n", $"Document: {path}\nStatus: {doc.Status}\n") +
                 AgentRunner.Clip(doc.Text.Length == 0 ? Tr("Извлекаемый текст недоступен.", "Extractable text is unavailable.") : doc.Text, 16_000);
         }
+        string root = PathHelper.FinalPath(context.Resolve(args.Optional("directory")));
         if (context.AppFolder == null || !Directory.Exists(root))
             throw new ToolException(Tr("Папка индекса недоступна.", "The index directory is unavailable."));
         int limit = Math.Clamp(args.Int("limit", 12), 1, 40);

@@ -155,7 +155,7 @@ public partial class MainWindow
 
     void WarmReadAloud(string? text = null)
     {
-        if (!IsVisible || _talk != null || VoiceShown || !MicButton.IsEnabled || !_localPlayback.IsCompleted || !VoicePackage.SpeechReady) return;
+        if (!IsVisible || _talk != null || _talkClosing || VoiceShown || !MicButton.IsEnabled || !_localPlayback.IsCompleted || !VoicePackage.SpeechReady) return;
         _playbackIdle.Stop();
         _localPlayback = WarmReadAloudAsync(_agent.ReplyLanguageFor(text));
     }

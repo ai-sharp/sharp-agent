@@ -6,31 +6,32 @@ namespace SharpAgent;
 
 public partial class MainWindow
 {
-    sealed class ProgressSection
+    internal sealed class ProgressSection
     {
         readonly Shimmer _label = new() { TextTrimming = TextTrimming.CharacterEllipsis, VerticalAlignment = VerticalAlignment.Center };
         readonly DockPanel _header = new() { MinHeight = 25 };
-        TextBlock? _error, _reconnectGlyph;
-        int _errors;
+        TextBlock? _reconnectGlyph;
+        int _pending;
+        string? _glyph;
+        PlanCard? _plan;
         bool _expandAfterReconnect;
         public readonly StackPanel Items = new();
         public readonly Expander View = new() { Style = Theme.Style("ProgressSection") };
-        public PlanCard? Plan;
-        public ProgressSection? Searches, WebSearches, Computer;
+        public FrameworkElement? Plan => _plan?.View;
         public bool IsRunning => _label.IsActive;
         public Shimmer Label => _label;
         public string? ReconnectStatus { get; private set; }
 
         public ProgressSection(string title, string? glyph = null)
         {
-            if (glyph != null) _header.Children.Add(GlyphText(glyph, 16, "TextMuted", new(0, 0, 8, 0)));
+            _glyph = glyph;
+            if (glyph != null) _header.Children.Add(ToolIcon(glyph));
             _label.AlwaysAnimate = glyph == null;
             _header.Children.Add(_label);
             View.Header = _header;
-            // Children sit 34 in, with a guide line under the centre of the group glyph.
             View.Content = glyph == null ? Items : new Border
             {
-                BorderThickness = new(1, 0, 0, 0), Margin = new(7, 0, 0, 0), Padding = new(26, 0, 0, 0), Child = Items,
+                BorderThickness = new(1, 0, 0, 0), Margin = new(7, 0, 0, 0), Padding = new(16, 0, 0, 0), Child = Items,
             }.Paint(BorderBrushProperty, "Line");
             SetTitle(title, animate: false);
         }
@@ -61,49 +62,49 @@ public partial class MainWindow
             ReconnectStatus = status;
         }
 
-        public void ShowError(string text)
+        public static ProgressSection AddGroupedTool(Panel parent, UIElement item, string glyph, string action)
         {
-            if (_error == null)
+            var rows = parent.Children;
+            if (rows.Count == 0 || rows[^1] is not Expander { Tag: ProgressSection group })
             {
-                _error = new TextBlock { Margin = new(8, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center }.Paint(ForegroundProperty, "DangerText");
-                _header.Children.Add(_error);
+                group = new("", glyph) { View = { IsExpanded = true } };
+                group.View.Tag = group;
+                rows.Add(group.View);
             }
-            _error.Text = ++_errors > 1 ? Tr($"Ошибок: {_errors} · {text}", $"Errors: {_errors} · {text}") : text;
-        }
-
-        public static ProgressSection Collapsed(string title, string glyph, Panel parent)
-        {
-            var group = new ProgressSection(title, glyph);
-            parent.Children.Add(group.View);
-            return group;
-        }
-
-        public static ProgressSection AddGroupedTool(ref ProgressSection? group, Panel parent, UIElement item, string name)
-        {
-            var (glyph, title) = ComputerTools.IsControl(name)
-                ? (Glyphs.Laptop, Tr("Использование компьютера", "Computer use"))
-                : Describe(name);
-            group ??= Collapsed(title, glyph, parent);
+            else if (group._glyph != glyph)
+            {
+                group._glyph = glyph;
+                group._header.Children.RemoveAt(0);
+                group._header.Children.Insert(0, ToolIcon(glyph));
+            }
             group.Items.Children.Add(item);
-            group.SetTitle($"{title} · {group.Items.Children.Count}");
+            group._pending++;
+            group.Label.IsActive = true;
+            group.SetTitle(action.ReplaceLineEndings(" ").Replace('\t', ' '), animate: false);
             return group;
+        }
+
+        public void FinishTool(bool failed)
+        {
+            Label.IsActive = --_pending > 0;
+            if (failed) AutomationProperties.SetItemStatus(View, Tr("Есть ошибки или предупреждения", "Contains errors or warnings"));
         }
 
         public void Start()
         {
             _label.IsActive = View.IsExpanded = true;
-            Plan?.Update(IsRunning);
+            _plan?.Update(IsRunning);
         }
 
         public void SetPlan(List<AgentRunner.PlanItem> items, bool animate)
         {
             if (items.Count == 0) return;
-            if (Plan == null)
+            if (_plan == null)
             {
-                Plan = new();
-                Items.Children.Insert(0, Plan.View);
+                _plan = new();
+                Items.Children.Insert(0, _plan.View);
             }
-            Plan.Update(IsRunning, items, animate: IsRunning && animate);
+            _plan.Update(IsRunning, items, animate: IsRunning && animate);
         }
 
         public void Finish(string title)
@@ -112,7 +113,7 @@ public partial class MainWindow
             _label.IsActive = false;
             SetReconnectStatus(null);
             View.IsExpanded = false;
-            Plan?.Update(IsRunning);
+            _plan?.Update(IsRunning);
         }
     }
 
@@ -127,6 +128,7 @@ public partial class MainWindow
 
         public PlanCard()
         {
+            ((Border)_section.View.Content).Padding = new(26, 0, 0, 0);
             _section.Items.Children.Add(_meter);
             _section.Items.Children.Add(_tasks);
         }
@@ -274,8 +276,7 @@ public partial class MainWindow
     void ResetProgressStep()
     {
         FlushModelProgress();
-        _chatView.Commands = null;
-        _chatView.SingleCommand = null;
+        _chatView.RenderedProgress = null;
         _chatView.ReasoningRow = _chatView.CommentaryRow = null;
     }
 
@@ -365,8 +366,13 @@ public partial class MainWindow
         _modelProgressTimer?.Stop();
         if (_pendingModelProgress is not { } progress) return;
         _pendingModelProgress = null;
-        UpdateProgressText(ref _chatView.ReasoningRow, progress.Reasoning, Tr("Рассуждения модели", "Model reasoning"));
-        UpdateProgressText(ref _chatView.CommentaryRow, progress.Commentary, Tr("Промежуточное сообщение", "Interim message"));
+        var previous = _chatView.RenderedProgress;
+        if (progress.Commentary != null && progress.Commentary.Trim() == progress.Reasoning?.Trim()) progress = progress with { Commentary = null };
+        if (previous?.Reasoning != progress.Reasoning)
+            UpdateProgressText(ref _chatView.ReasoningRow, progress.Reasoning, Tr("Рассуждения модели", "Model reasoning"));
+        if (previous?.Commentary != progress.Commentary)
+            UpdateProgressText(ref _chatView.CommentaryRow, progress.Commentary, Tr("Промежуточное сообщение", "Interim message"));
+        _chatView.RenderedProgress = progress;
     }
 
     void UpdateProgressText(ref RichTextBox? row, string? markdown, string label)
@@ -495,13 +501,25 @@ public partial class MainWindow
             SyncCompactChat();
             _compactChat?.SetStatus(string.IsNullOrWhiteSpace(markdown) ? Tr("Запрос завершён", "Request complete") : Tr("Ответ готов", "Response ready"), "Success");
         }
-        else if (!string.IsNullOrWhiteSpace(markdown)) AddProgressItem(ProgressText(markdown, Tr("Промежуточное сообщение", "Interim message")));
+        else ShowInterimText(markdown);
+    }
+
+    RichTextBox? MatchingProgressText(string text) => text == _chatView.RenderedProgress?.Commentary?.Trim() ? _chatView.CommentaryRow :
+        text == _chatView.RenderedProgress?.Reasoning?.Trim() ? _chatView.ReasoningRow : null;
+
+    void ShowInterimText(string text, int? messageIndex = null)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return;
+        var row = MatchingProgressText(text);
+        if (row == null) AddProgressItem(row = ProgressText(text, Tr("Промежуточное сообщение", "Interim message")));
+        if (messageIndex is { } index) row.SetValue(SearchMessageProperty, index);
     }
 
     void ShowFinalAnswer(string markdown, TimeSpan? elapsed, DateTimeOffset? sentAt, string[] nextActions)
     {
         _chatView.NextActions = nextActions;
-        EnsureProgress();
+        var progress = EnsureProgress();
+        if (MatchingProgressText(markdown) is { } duplicate) progress.Items.Children.Remove(duplicate);
         FinishProgress(elapsed is { } time ? Tr("Выполнено за ", "Completed in ") + Tokens.Duration(time) : Tr("Выполнено", "Completed"));
         _chatView.Progress = null;
         _chatView.ProgressHint = null;
@@ -518,75 +536,19 @@ public partial class MainWindow
     void AddProgressItem(UIElement item)
     {
         SetProgressHint(null);
-        var progress = EnsureProgress();
-        _chatView.Commands = null;
-        _chatView.SingleCommand = null;
-        progress.Computer = null;
-        progress.Items.Children.Add(item);
+        EnsureProgress().Items.Children.Add(item);
     }
 
     void CompletePlan(string id, string argumentsJson, string output, bool isError)
     {
         if (isError)
         {
-            CompleteToolRow(AddToolRow(id, "update_plan", argumentsJson), output, true);
+            CompleteToolRows(AddToolRows(id, "update_plan", argumentsJson), output, true);
             return;
         }
         var items = AgentRunner.PlanItems(ParseObject(argumentsJson));
         if (items.Count == 0) return;
         SetProgressHint(null);
-        var progress = EnsureProgress();
-        progress.Computer = null;
-        progress.SetPlan(items, animate: !_suppressAnimation);
-    }
-
-    ProgressSection? AddProgressTool(string name, UIElement item)
-    {
-        var current = EnsureProgress();
-        if (ComputerTools.IsControl(name))
-        {
-            SetProgressHint(null);
-            _chatView.Commands = null;
-            _chatView.SingleCommand = null;
-            var children = current.Items.Children;
-            if (children.Count == 0 || children[^1] != current.Computer?.View) current.Computer = null;
-            ProgressSection.AddGroupedTool(ref current.Computer, current.Items, item, name);
-            return null;
-        }
-        if (name is "search_text" or WebResearch.Name)
-        {
-            SetProgressHint(null);
-            _chatView.Commands = null;
-            _chatView.SingleCommand = null;
-            ref var searches = ref (name == WebResearch.Name ? ref current.WebSearches : ref current.Searches);
-            var group = ProgressSection.AddGroupedTool(ref searches, current.Items, item, name);
-            return name == WebResearch.Name ? group : null;
-        }
-        if (name is not ("exec_command" or "run_command" or "run_plugin"))
-        {
-            AddProgressItem(item);
-            return null;
-        }
-        var rows = current.Items.Children;
-        var last = rows.Count > 0 ? rows[^1] : null;
-        var commands = _chatView.Commands;
-        if (commands == null || last != commands.View)
-        {
-            if (_chatView.SingleCommand is not { } first || first != last)
-            {
-                AddProgressItem(item);
-                _chatView.SingleCommand = item;
-                return null;
-            }
-            commands = _chatView.Commands = new(Tr("Команды · 2", "Commands · 2"), Glyphs.Terminal) { View = { IsExpanded = true } };
-            _chatView.SingleCommand = null;
-            rows.RemoveAt(rows.Count - 1);
-            rows.Add(commands.View);
-            commands.Items.Children.Add(first);
-        }
-        commands.Items.Children.Add(item);
-        int count = commands.Items.Children.Count;
-        commands.SetTitle(Tr($"Команды · {count}", $"Commands · {count}"), animate: false);
-        return null;
+        EnsureProgress().SetPlan(items, animate: !_suppressAnimation);
     }
 }

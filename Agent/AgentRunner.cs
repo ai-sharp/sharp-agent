@@ -32,7 +32,7 @@ public sealed partial class AgentRunner(ToolRegistry tools, ChatStore store)
     readonly HashSet<string> _toolReasoningModels = new(StringComparer.OrdinalIgnoreCase);
     readonly Dictionary<string, (long Size, DateTime Written, string? Url)> _imageCache = new(StringComparer.OrdinalIgnoreCase);
     readonly Dictionary<string, (string Output, int Count)> _repeats = new();
-    readonly Dictionary<CommandShell, CommandRestriction> _blockedShells = new();
+    readonly System.Collections.Concurrent.ConcurrentDictionary<CommandShell, CommandRestriction> _blockedShells = new();
     readonly Dictionary<ReadKey, (string Id, ToolOutcome Outcome)> _reads = new();
     readonly Dictionary<string, string> _activePlugins = new(StringComparer.OrdinalIgnoreCase);
     readonly Dictionary<string, int> _inputCaps = new(StringComparer.OrdinalIgnoreCase);
@@ -68,6 +68,7 @@ public sealed partial class AgentRunner(ToolRegistry tools, ChatStore store)
     public bool AutoChatTitles { get; set; } = true;
     public bool RussianLanguage { get; set; }
     public bool WorkMode { get; private set; } = true;
+    internal ToolContext Context => tools.Context;
     public bool IsTemporary { get => _isTemporary; init => _isTemporary = value; }
     string PromptText(string russian, string english) => RussianLanguage ? russian : english;
     internal ReplyLanguage ReplyLanguageFor(string? input = null)
@@ -198,8 +199,8 @@ public sealed partial class AgentRunner(ToolRegistry tools, ChatStore store)
     public async Task RunAsync(string userText, IReadOnlyList<Attachment> attachments, string model, CancellationToken ct,
         DateTimeOffset? sentAt = null, bool useSelectedModel = false, ReplyLanguage? replyLanguage = null, bool fromVoice = false)
     {
-        var local = !useSelectedModel && attachments.Count == 0 ? LocalActionRouter.Match(userText) : null;
-        var diagnosis = !useSelectedModel && !delegated && attachments.Count == 0 ? LocalActionRouter.Diagnosis(userText) : null;
+        var local = WorkMode && (!useSelectedModel || fromVoice) && attachments.Count == 0 ? LocalActionRouter.Match(userText) : null;
+        var diagnosis = WorkMode && !useSelectedModel && !delegated && attachments.Count == 0 ? LocalActionRouter.Diagnosis(userText) : null;
         bool simple = !useSelectedModel && local == null && !delegated && !WorkMode && attachments.Count == 0 && AdaptiveModelRouter.IsSimple(userText);
         var localModel = simple && tools.Context.SandboxRoot == null ? LocalModel?.Invoke() : null;
         var candidate = simple && localModel == null ? EconomyModel?.Invoke() : null;
@@ -209,6 +210,7 @@ public sealed partial class AgentRunner(ToolRegistry tools, ChatStore store)
         if (local == null && localModel == null && diagnosis == null) EnsureApi();
         _model = model;
         ResetReads();
+        if (WorkMode) _readStamp = tools.Context.ProjectWatcher.InspectionStamp(tools.Context.WorkingDirectory);
         _turnClock.Reset();
         var message = new JsonObject { ["role"] = "user", ["content"] = userText,
             [MetaField] = new JsonObject { [SentAtField] = FormatSentAt(sentAt ?? DateTimeOffset.UtcNow) } };
@@ -253,6 +255,7 @@ public sealed partial class AgentRunner(ToolRegistry tools, ChatStore store)
     internal static bool HasPendingTitle(JsonNode? first) => Bool(MetaOf(first)?[PendingTitleField]) == true;
 
     internal static bool FromVoice(JsonNode? message) => Bool(MetaOf(message)?["voice"]) == true;
+    internal bool VoiceRequest => FromVoice(LastUser());
 
     async Task RunModelTurnAsync(string model, CancellationToken ct, string? repository = null)
     {
@@ -276,6 +279,16 @@ public sealed partial class AgentRunner(ToolRegistry tools, ChatStore store)
         try
         {
             if (repository != null) await RunLocalToolAsync(WebResearch.Name, new() { ["repository"] = repository }, ct);
+            if (!delegated && WorkMode && UseSubagents && _history[^1] is JsonObject user && Role(user) == "user" &&
+                FromVoice(user) && Attachment.ListFrom(user).Count == 0 && ExtractText(user["content"]) is { } request &&
+                CanDelegate(user, request) && TalkWords.Assignments(request) is { Length: > 0 } jobs)
+                await RunLocalToolAsync("delegate_tasks", new()
+                {
+                    ["tasks"] = new JsonArray([.. jobs.Select((job, i) => new JsonObject
+                    {
+                        ["title"] = PromptText($"Голосовое поручение {i + 1}", $"Voice assignment {i + 1}"), ["task"] = job,
+                    })]),
+                }, ct);
             await LoopAsync(model, ct);
         }
         finally
@@ -295,7 +308,7 @@ public sealed partial class AgentRunner(ToolRegistry tools, ChatStore store)
                     " Short greetings, slang and typos are ambiguous. Never echo the original message or return a question." },
                  new JsonObject { ["role"] = "user", ["content"] = subject.Length > 2000 ? subject[..2000] : subject }];
             var input = new RequestInputMeter().Measure(Provider, model, messages, null, 0, 0);
-            var result = await TrackModelAsync("title", model, input.Total, 0, retry => api.CompleteAsync(model, messages,
+            var result = await TrackModelAsync("title", model, input.Total, 0, (retry, _) => api.CompleteAsync(model, messages,
                 [], Provider == AgentProvider.ChatGpt ? null : 128, null, (_, _) => { }, _ => { }, ct,
                 callTools: false, retrying: retry), input: input);
             var raw = ExtractText(result.Message["content"]);
@@ -359,13 +372,13 @@ public sealed partial class AgentRunner(ToolRegistry tools, ChatStore store)
             await RunLocalAsync(local, ct);
             return;
         }
-        _repeats.Clear();
-        _blockedShells.Clear();
-        RestorePlugins();
-        RestoreCompletedWrites();
-        InvalidateProjectContext();
-        _pendingLocalOperations = [];
-        _resumeContext = ResumeContext();
+        ResetReads(resuming: WorkMode);
+        if (WorkMode)
+        {
+            RestorePlugins();
+            RestoreCompletedWrites();
+            _resumeContext = ResumeContext();
+        }
         try
         {
             await Timed(async () =>
@@ -376,7 +389,7 @@ public sealed partial class AgentRunner(ToolRegistry tools, ChatStore store)
                     if (checkpoint?.Pending is { Length: > 0 } pending)
                     {
                         _pendingLocalOperations = pending;
-                        await FinishLocalAsync("diagnosis", _resumeContext);
+                        await FinishLocalAsync("diagnosis", _resumeContext!);
                         return;
                     }
                     if (await DiagnoseAsync(diagnosis, ct)) return;
@@ -396,11 +409,17 @@ public sealed partial class AgentRunner(ToolRegistry tools, ChatStore store)
         }
     }
 
-    void ResetReads()
+    void ResetReads(bool resuming = false)
     {
         _repeats.Clear();
         _blockedShells.Clear();
-        _reads.Clear();
+        if (!resuming)
+        {
+            _reads.Clear();
+            _batchReads.Clear();
+        }
+        _staleReads.Clear();
+        _readStamp = null;
         _activePlugins.Clear();
         _completedWrites.Clear();
         _resumeContext = null;
@@ -605,9 +624,17 @@ public sealed partial class AgentRunner(ToolRegistry tools, ChatStore store)
             {
                 void Emit(string? text, bool usesTools) => AssistantDelta?.Invoke(text, usesTools);
                 Action<string?, bool> stream = delegated ? Emit : new NextActionStream(Emit).Push;
-                var result = await TrackModelAsync("response", model, estimatedInput, images, retry =>
+                var result = await TrackModelAsync("response", model, estimatedInput, images, (retry, first) =>
                     Api!.CompleteAsync(model, messages, definitions, MaxTokens, effort,
-                        stream, progress => ProgressReported?.Invoke(progress), ct, retrying: retry), input: input);
+                        (text, usesTools) =>
+                        {
+                            if (!string.IsNullOrEmpty(text)) first();
+                            stream(text, usesTools);
+                        }, progress =>
+                        {
+                            if (progress is { Reasoning.Length: > 0 } or { Commentary.Length: > 0 }) first();
+                            ProgressReported?.Invoke(progress);
+                        }, ct, retrying: retry), input: input);
                 context.Observe(estimatedInput, result.Usage);
                 _sent = messages.Where(message => Role(message) == "tool").ToArray();
                 if (droppedImages)
@@ -651,21 +678,24 @@ public sealed partial class AgentRunner(ToolRegistry tools, ChatStore store)
         }
     }
 
-    async Task<ChatResult> TrackModelAsync(string kind, string model, int estimated, int images, Func<Action<int, int>, Task<ChatResult>> send,
+    async Task<ChatResult> TrackModelAsync(string kind, string model, int estimated, int images, Func<Action<int, int>, Action, Task<ChatResult>> send,
         bool reportRetries = true, RequestInput? input = null, Func<string>? cancellationReason = null)
     {
         var timeline = _timeline;
         var id = Guid.NewGuid().ToString("N");
         timeline?.Begin(id, kind, "AI", _timelineParent, model, estimated, images, input);
+        long start = Stopwatch.GetTimestamp();
+        long? first = null;
         try
         {
             var result = await send((attempt, total) =>
             {
                 timeline?.Retry(id);
                 if (reportRetries) Retrying?.Invoke(attempt, total);
-            });
+            }, () => first ??= (long)Stopwatch.GetElapsedTime(start).TotalMilliseconds);
             timeline?.ModelResult(id, result.FinishReason is "content_filter" ? "failed" :
-                result.FinishReason is "length" ? "warning" : "completed", result.Usage, result.FinishReason is "content_filter" or "length" ? result.FinishReason : null);
+                result.FinishReason is "length" ? "warning" : "completed", result.Usage,
+                result.FinishReason is "content_filter" or "length" ? result.FinishReason : null, first);
             return result;
         }
         catch (OperationCanceledException)
@@ -769,9 +799,9 @@ public sealed partial class AgentRunner(ToolRegistry tools, ChatStore store)
         int overhead = HistoryCompressor.EstimateAll(prefix) + RequestInputMeter.ToolTokens(definitions);
         var project = WorkMode ? await ProjectContextAsync(Math.Clamp((working - overhead - (needed.Count + documentImages.Count) * ImageTokens) * 3 /
             (harder ? 12 : 5), 0, harder ? 2200 : 11_000), ct) : null;
-        var environment = TextMessage(SystemPrompt.Context(tools.Context, definitions, delegated) + (project == null ? "" : "\n\n" + project));
+        var environment = WorkMode ? TextMessage(SystemPrompt.Context(tools.Context, definitions, delegated) + (project == null ? "" : "\n\n" + project)) : null;
         var note = RequestTail(harder);
-        if (PlanNote() is { } plan) note = (note ?? "") + "\n\n" + plan;
+        if (start > currentUser && PlanNote() is { } plan) note = (note ?? "") + "\n\n" + plan;
         JsonNode? tail = note == null ? null : TextMessage(note);
         var toolImages = new JsonArray();
         string? imageAnchor = null;
@@ -791,7 +821,7 @@ public sealed partial class AgentRunner(ToolRegistry tools, ChatStore store)
         int pinnedAt = -1;
         if (currentUser >= 0 && currentUser < start)
         {
-            prefix.Add(environment);
+            if (environment != null) prefix.Add(environment);
             var (request, imageCount) = await ProjectUserAsync(active!, currentUser);
             pinnedAt = prefix.Count;
             prefix.Add(request);
@@ -815,26 +845,31 @@ public sealed partial class AgentRunner(ToolRegistry tools, ChatStore store)
             }
             if (node is JsonObject message && (Role(node) == "assistant" || MetaOf(message) != null))
             {
+                if (index < currentUser && ReviewOf(message) != null && message["tool_calls"] == null)
+                {
+                    projected.Add(new JsonObject());
+                    continue;
+                }
                 var clean = (JsonObject)message.DeepClone();
                 clean.Remove(MetaField);
                 if (Role(message) == "assistant")
                     ProjectAssistant(clean, message, model, definitions.Count > 0 && _toolReasoningModels.Contains(model), index > currentUser);
-                if (Str(MetaOf(message)?[ReviewField]) is { } review) reviews.Add(i, TextMessage(review));
+                if (index > currentUser && ReviewOf(message) is { } review) reviews.Add(i, TextMessage(review));
                 node = clean;
             }
             projected.Add(node);
         }
         int fixedCost = HistoryCompressor.EstimateAll(prefix) + RequestInputMeter.ToolTokens(definitions) + shown * ImageTokens +
-            (currentUser >= start || currentUser < 0 ? HistoryCompressor.Estimate(environment) : 0) +
+            (environment != null && (currentUser >= start || currentUser < 0) ? HistoryCompressor.Estimate(environment) : 0) +
             (tail == null ? 0 : HistoryCompressor.Estimate(tail)) + (imageMessage == null ? 0 : HistoryCompressor.Estimate(imageMessage)) +
             HistoryCompressor.EstimateAll(reviews.Values);
         int room = budget - fixedCost;
         int target = Math.Min(room, working - fixedCost);
         const int RecentResultTokens = 2_600;
         var old = groups.Where(group => !group.Pending && group.End < protect).ToArray();
-        var archivedObservations = ArchiveDesktopObservations();
+        var archivedObservations = ArchiveObservations();
         var superseded = groups.Count > 1 ? SupersededResults(currentUser) : [];
-        var staleReads = groups.Count > 1 ? StaleReads() : [];
+        var staleReads = WorkMode && groups.Count > 1 ? StaleReads() : [];
         int recentRoom = RecentResultTokens;
         for (int g = groups.Count - 1; g >= 0; g--)
         {
@@ -933,7 +968,7 @@ public sealed partial class AgentRunner(ToolRegistry tools, ChatStore store)
             if (ToolOutputStore.ReferenceOf(output) != null) recovery.Add(ToolOutputStore.Name);
         }
         var added = tools.Definitions.OfType<JsonObject>().Where(item => Str(item["function"]?["name"]) is { } name &&
-            recovery.Contains(name) && !definitions.Any(definition => Str(definition?["function"]?["name"]) == name)).ToArray();
+            WorkMode && recovery.Contains(name) && !definitions.Any(definition => Str(definition?["function"]?["name"]) == name)).ToArray();
         if (added.Length > 0)
         {
             _scopedDefinitions = new JsonArray([.. definitions.Select(definition => definition?.DeepClone()), .. added.Select(item => item.DeepClone())]);
@@ -941,11 +976,11 @@ public sealed partial class AgentRunner(ToolRegistry tools, ChatStore store)
         }
 
         var list = prefix;
-        if (currentUser < 0) list.Add(environment);
+        if (currentUser < 0 && environment != null) list.Add(environment);
         for (int i = 0; i < projected.Count; i++)
         {
-            if (i + start == currentUser) list.Add(environment);
-            if (!archivedAnswers.Contains(i) && !archivedObservations.Contains(i)) list.Add(projected[i]);
+            if (i + start == currentUser && environment != null) list.Add(environment);
+            if (Role(projected[i]) != null && !archivedAnswers.Contains(i) && !archivedObservations.Contains(i)) list.Add(projected[i]);
             if (reviews.TryGetValue(i, out var review)) list.Add(review);
             if (imageMessage != null && Str(projected[i]["tool_call_id"]) == imageAnchor)
             {
@@ -975,27 +1010,45 @@ public sealed partial class AgentRunner(ToolRegistry tools, ChatStore store)
         void PreviewResult(int index, int chars, string? state)
         {
             var message = projected[index];
-            if (Str(message["content"]) is not { } output || output.Length <= chars && state == null) return;
+            if (Str(message["content"]) is not { } output) return;
+            if (output.Length <= chars)
+            {
+                if (state != null) projected[index] = ToolMessage(Str(message["tool_call_id"])!, state + "\n" + output);
+                return;
+            }
             int key = start + index;
             if (!context.ResultPreviews.TryGetValue(key, out var cached) || cached.State != state || cached.Chars != chars)
                 context.ResultPreviews[key] = cached = (chars, state, ToolPreview(original[index], output, chars, state, context));
             var preview = cached.Text;
-            if (preview != null && preview.Length < output.Length)
+            if (state != null && (preview == null || preview.Length >= output.Length))
+                projected[index] = ToolMessage(Str(message["tool_call_id"])!, state + "\n" + output);
+            else if (preview != null && preview.Length < output.Length)
                 projected[index] = ToolMessage(Str(message["tool_call_id"])!, preview);
         }
 
-        HashSet<int> ArchiveDesktopObservations()
+        HashSet<int> ArchiveObservations()
         {
             const int archiveSize = 12;
             var archived = new HashSet<int>();
+            if (old.Length < archiveSize || !WorkMode) return archived;
             var omitted = new JsonObject();
-            var candidates = old.Where(group => start + group.Start > currentUser &&
-                original[group.Start]["tool_calls"] is JsonArray calls && DesktopObservationGroup(calls)).ToArray();
+            var files = new Dictionary<int, string>();
+            var candidates = old.Where(group =>
+            {
+                if (start + group.Start <= currentUser || original[group.Start]["tool_calls"] is not JsonArray calls) return false;
+                if (DesktopObservationGroup(calls)) return true;
+                if (calls.Count != 1 || group.End != group.Start + 1 || Str(calls[0]?["function"]?["name"]) != "get_file_info" ||
+                    !string.IsNullOrWhiteSpace(ExtractText(original[group.Start]["content"])) ||
+                    Str(original[group.End]["content"]) is not { } output || output.Contains(RepeatReply) ||
+                    !(output.StartsWith("Файл: ") || output.StartsWith("Папка: ") || output.StartsWith("Не существует: "))) return false;
+                files[group.Start] = output.Split('\n', 2)[0].Replace(tools.Context.WorkingDirectory + "\\", "", StringComparison.OrdinalIgnoreCase);
+                return true;
+            }).ToArray();
             for (int at = 0; at + archiveSize <= candidates.Length; at += archiveSize)
             {
                 var chunk = candidates.AsSpan(at, archiveSize);
                 int last = chunk[^1].End;
-                var key = $"desktop-{start + chunk[0].Start}-{start + last}";
+                var key = $"observations-{start + chunk[0].Start}-{start + last}";
                 if (!context.SavedResults.TryGetValue(key, out var reference))
                 {
                     var transcript = new StringBuilder();
@@ -1005,18 +1058,22 @@ public sealed partial class AgentRunner(ToolRegistry tools, ChatStore store)
                     reference = SavedResult(key, transcript.ToString(), context);
                 }
                 if (reference == null) continue;
+                var summary = new StringBuilder(reference);
                 foreach (var group in chunk)
+                {
+                    if (files.TryGetValue(group.Start, out var file)) summary.Append('\n').Append(file);
                     for (int i = group.Start; i <= group.End; i++)
                     {
                         archived.Add(i);
                         projected[i] = omitted;
                     }
+                }
                 archived.Remove(last);
                 projected[last] = new JsonObject
                 {
                     ["role"] = "assistant",
-                    ["content"] = reference + PromptText("\nПредыдущие наблюдения за окнами сохранены. Для действий используй последнее состояние окна.",
-                        "\nEarlier window observations are saved. Use the latest window state for actions."),
+                    ["content"] = summary.Append(PromptText("\nПрежние наблюдения сохранены. Учитывай последнее состояние.",
+                        "\nEarlier observations are saved. Use the latest state.")).ToString(),
                 };
             }
             return archived;
@@ -1249,10 +1306,10 @@ public sealed partial class AgentRunner(ToolRegistry tools, ChatStore store)
             {
                 ct.ThrowIfCancellationRequested();
                 int end = done + 1;
-                if (ToolRegistry.IsReadOnly(calls[done].Name))
-                    while (end < calls.Count && ToolRegistry.IsReadOnly(calls[end].Name)) end++;
+                if (CanRunTogether(calls[done]))
+                    while (end < calls.Count && end - done < 6 && CanRunTogether(calls[end])) end++;
                 var batch = calls.GetRange(done, end - done);
-                if (!ToolRegistry.IsReadOnly(batch[0].Name)) await CheckpointAsync(batch.Select(call => call.Name).ToArray());
+                if (batch.Any(call => !ToolRegistry.IsReadOnly(call.Name))) await CheckpointAsync(batch.Select(call => call.Name).ToArray());
                 var executions = PrepareCalls(batch, ct);
                 var outcomes = await Task.WhenAll(executions.Select(execution => execution.Task));
                 var finished = new List<ToolResultEvent>();
@@ -1275,8 +1332,8 @@ public sealed partial class AgentRunner(ToolRegistry tools, ChatStore store)
                             "\n\n[Application: the check returned the same result again. Use the latest observation and continue the task. If the current action makes no progress, try another method within the approved access or complete the remaining independent steps. Ask for help only for a specific step after exhausting available methods.]");
                     }
                     var message = ToolMessage(call.Id, output, outcome.Diff);
-                    if (reused) message[MetaField] = new JsonObject { ["action_reused"] = true };
-                    if (call.Name == "exec_command" && VerificationCommand(call)) message[MetaField] = new JsonObject { ["verification"] = true };
+                    if (reused) EnsureMeta(message)["action_reused"] = true;
+                    if (call.Name == "exec_command" && VerificationCommand(call)) EnsureMeta(message)["verification"] = true;
                     if (outcome.CompletedCommand is { } finishedCommand)
                     {
                         var meta = EnsureMeta(message);
@@ -1285,19 +1342,11 @@ public sealed partial class AgentRunner(ToolRegistry tools, ChatStore store)
                     }
                     if (outcome.Restriction != null) EnsureMeta(message)["command_restricted"] = true;
                     if (!outcome.IsError && !outcome.IsWarning && execution.Key is { } read &&
-                        (call.Name == "local_batch" || call.Name == "exec_command" && CommandLog.ResultOf(outcome.Output) == "код 0"))
+                        (call.Name is "local_batch" or "list_directory" or "search_files" or "get_file_info" || call.Name == "exec_command" && CommandLog.ResultOf(outcome.Output) == "код 0"))
                         EnsureMeta(message)["read_identity"] = read.Identity;
                     if (outcome.SavedOutput is { } saved)
                         EnsureMeta(message)["saved_read"] = saved;
-                    if (outcome.DelegatedUsage is { } usage)
-                    {
-                        var meta = new JsonObject
-                        {
-                            ["provider"] = Provider.ToString(), ["model"] = _model,
-                        };
-                        usage.Save(meta);
-                        message[MetaField] = meta;
-                    }
+                    RecordDelegatedUsage(message, outcome);
                     if (!reused && !outcome.IsError && !outcome.IsWarning) RecordChange(call, message, outcome.Change);
                     if (outcome.Changes is { Length: > 0 } patch)
                         EnsureMeta(message)["patch_changes"] = new JsonArray([.. patch.Select(ChangeJson)]);
@@ -1350,9 +1399,15 @@ public sealed partial class AgentRunner(ToolRegistry tools, ChatStore store)
                 probeOutput = probe.Output;
             }
         }
-        if (identity == null && !reused && outcome.Restriction == null && !ToolRegistry.IsReadOnly(call.Name))
+        if (call.Name == "exec_command" && outcome.IsWarning && ToolRegistry.CommandFailed(outcome.Output))
         {
-            if (!outcome.IsError && call.Name is not ("update_plan" or "ask_user")) _repeats.Clear();
+            identity = "failed:" + CallKey(call);
+            probeOutput = CommandLog.WithoutIds(outcome.Output);
+        }
+        if (identity == null && !reused && outcome.Restriction == null && !ToolRegistry.IsReadOnly(call.Name) &&
+            call.Name is not ("update_plan" or "enable_tools") && (!outcome.IsError || ComputerTools.IsControl(call.Name)))
+        {
+            if (!outcome.IsError && call.Name != "ask_user") _repeats.Clear();
             return false;
         }
         string key = outcome.Restriction?.UnavailableShell is { } shell ? "shell:" + shell : identity ?? CallKey(call);
@@ -1362,13 +1417,22 @@ public sealed partial class AgentRunner(ToolRegistry tools, ChatStore store)
         var output = outcome.Restriction?.Message ?? probeOutput ?? outcome.Output;
         int count = known && seen.Output == output ? seen.Count + 1 : 1;
         _repeats[key] = (output, count);
-        return count >= (probeOutput != null ? 2 : 3);
+        return count >= (probeOutput != null || outcome.IsError ? 2 : 3);
     }
 
-    static string CallKey(ToolCallEvent call)
+    static string CallKey(ToolCallEvent call) =>
+        call.Name + " " + (ArgsOf(call) is { } args ? OrderedArguments(args) : call.ArgumentsJson);
+
+    static string OrderedArguments(JsonObject args)
     {
-        try { return call.Name + " " + (JsonNode.Parse(call.ArgumentsJson)?.ToJsonString() ?? ""); }
-        catch (JsonException) { return call.Name + " " + call.ArgumentsJson; }
+        static JsonNode? Ordered(JsonNode? value) => value switch
+        {
+            JsonObject map => new JsonObject(map.OrderBy(pair => pair.Key, StringComparer.Ordinal)
+                .Select(pair => KeyValuePair.Create(pair.Key, Ordered(pair.Value)))),
+            JsonArray list => new JsonArray([.. list.Select(Ordered)]),
+            _ => value?.DeepClone(),
+        };
+        return Ordered(args)!.ToJsonString(Compact);
     }
 
     static JsonObject ToolMessage(string id, string content, FileDiff? diff = null)

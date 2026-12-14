@@ -1,6 +1,6 @@
 namespace SharpAgent.Ui;
 
-public sealed class PathRefs(Func<string> workingDirectory)
+public sealed class PathRefs(Func<string?> workingDirectory)
 {
     const int MaxPathLength = 400;
     const string Forbidden = "<>\"|?*\n\r\t`", TrailingPunctuation = ".,;:!?)]}»\"'… \u00A0";
@@ -19,9 +19,9 @@ public sealed class PathRefs(Func<string> workingDirectory)
             else if (text is ['~', '/' or '\\', ..]) text = Path.Combine(Home, text[2..]);
             if (!(text is [var drive, ':', '\\' or '/', ..] && char.IsAsciiLetter(drive)))
             {
-                if (!allowRelative || text.Contains(':') ||
+                if (!allowRelative || workingDirectory() is not { } folder || text.Contains(':') ||
                     !text.AsSpan().ContainsAny(@"\/") && !Regex.IsMatch(text, @"\.[A-Za-z0-9]{1,10}$")) return null;
-                text = Path.Combine(workingDirectory(), text);
+                text = Path.Combine(folder, text);
             }
             var full = Path.GetFullPath(text);
             return IsOnLocalDrive(full) && Path.Exists(full) ? full : null;

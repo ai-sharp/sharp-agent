@@ -29,7 +29,8 @@ public sealed class ToolContext
     public bool ComputerUse { get; set; }
     internal ChatFileAccess FileAccess { get; } = new();
     internal SnapshotStore Snapshots { get; } = new();
-    internal ProjectWatcher ProjectWatcher { get; } = new();
+    internal ProjectWatcher ProjectWatcher { get; set; } = new();
+
     public Func<string, string, CancellationToken, Task<byte[]>>? GenerateImage { get; set; }
     public Action<string>? OpenUrl { get; set; }
     public Func<IntPtr>? BrowserWindow { get; set; }
@@ -39,6 +40,9 @@ public sealed class ToolContext
     public string? PluginsFolder => AppFolder != null ? App("plugins") : null;
     internal string CodeIndexFolder => App(@"cache\code-index");
     internal string DatabaseFolder => App("database");
+
+    // Separate working directories still need a shared lock for writes to the same physical file.
+    internal ToolContext ForChat() => (ToolContext)MemberwiseClone();
 
     string App(string name) => Path.Combine(AppFolder!, name);
 
@@ -55,10 +59,13 @@ public sealed class ToolContext
     internal bool IsForeignShare(string full) =>
         full.StartsWith(@"\\") && !IsInside(full, WorkingDirectory) && (AppFolder == null || !IsInside(full, AppFolder));
 
+    internal bool WithinSandbox(string full) => SandboxRoot is not { } root ||
+        IsInside(full, root) && IsInside(FinalPath(full), FinalPath(root));
+
     public string Resolve(string? path)
     {
         var full = PathHelper.Resolve(path, WorkingDirectory);
-        if (SandboxRoot is { } root && !(IsInside(full, root) && IsInside(FinalPath(full), FinalPath(root))))
+        if (!WithinSandbox(full))
             throw new ToolException($"Включён режим песочницы: работать можно только внутри папки {SandboxRoot}. " +
                 $"Путь «{full}» находится за её пределами.");
         return IsForeignShare(full) && !NetworkAllowed.Value
@@ -152,6 +159,7 @@ public sealed class ToolArgs(JsonObject obj)
     }
     internal PatchTool.Change[]? PatchChanges { get; set; }
     internal string? CompletedCommand { get; set; }
+    internal int CompletedOperations { get; set; }
     internal string? ConfirmedRevision { get; set; }
     internal JsonArray Array(string name) => obj[name] as JsonArray ?? [];
     public string Required(string name, bool allowEmpty = false) =>

@@ -7,9 +7,11 @@ public partial class MainWindow
     async Task<LocalProjectContext.GitBranches?> RefreshGitBranchAsync(bool openMenu = false)
     {
         int request = ++_gitBranchRequest;
-        var folder = _toolContext.WorkingDirectory;
+        if (!_startupChatReady || !_agent.WorkMode) return null;
+        var context = _toolContext;
+        var folder = context.WorkingDirectory;
         LocalProjectContext.GitBranches? branches = null;
-        try { branches = await Task.Run(() => LocalProjectContext.ReadBranchesAsync(_toolContext, folder, openMenu)); }
+        try { branches = await Task.Run(() => LocalProjectContext.ReadBranchesAsync(context, folder, openMenu)); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ToolException or ArgumentException)
         {
             if (openMenu && request == _gitBranchRequest) ShowToast(ex.Message, ToastKind.Warning);

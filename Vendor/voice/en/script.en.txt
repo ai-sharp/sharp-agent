@@ -353,3 +353,12 @@ No command is marked as running right now.
 I don't have a completed command result for this task yet.
 There isn't a command result to report in this conversation yet.
 I haven't seen a command finish in the main task yet.
+
+@(?<Workers>how\s+many\s+sub[ -]?agents\s+are\s+(?:running|active)|(?:how|what)\s+are\s+(?:the\s+)?sub[ -]?agents\s+doing|sub[ -]?agent\s+status)
+No subagents have started yet.
+
+@(?<Queue>what(?:'s|\s+is)\s+(?:in\s+the\s+queue|queued)|how\s+many\s+tasks\s+are\s+(?:running|queued))
+The queue is empty.
+
+@(?<Result>what(?:'s|\s+is|\s+was)\s+the\s+(?:task\s+)?(?:result|outcome)|how\s+did\s+the\s+task\s+go|read\s+the\s+result)
+There's no final result yet.

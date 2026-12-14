@@ -5,17 +5,25 @@ namespace SharpAgent.Core;
 sealed class LocalVoice : IDisposable
 {
     const int MaxSegmentSeconds = 20;
-    readonly OfflineRecognizer? _recognizer;
+    OfflineRecognizer? _recognizer;
+    VoiceRecognitionMode _recognitionMode;
     readonly string _russianVoice, _englishVoice;
     readonly SileroSpeech? _silero;
     OfflineTts? _russian, _english;
 
-    internal LocalVoice(bool recognize = false, VoiceRecognitionMode mode = VoiceRecognitionMode.Auto, string? russianVoice = null, string? englishVoice = null)
+    internal LocalVoice(string? russianVoice = null, string? englishVoice = null)
     {
         _russianVoice = RussianVoice(russianVoice);
         _englishVoice = EnglishVoice(englishVoice);
         if (_russianVoice != "denis" && VoicePackage.SileroReady) _silero = new(Path.Combine(VoicePackage.Root, VoicePackage.Silero, VoicePackage.SileroModel));
-        if (!recognize) return;
+    }
+
+    internal void PrepareRecognition(VoiceRecognitionMode mode)
+    {
+        if (_recognizer != null && mode == _recognitionMode) return;
+        _recognizer?.Dispose();
+        _recognizer = null;
+        _recognitionMode = mode;
         var config = new OfflineRecognizerConfig();
         var folder = Path.Combine(VoicePackage.Root, VoicePackage.RecognizerFolder(mode));
         if (mode == VoiceRecognitionMode.Russian)
@@ -47,11 +55,12 @@ sealed class LocalVoice : IDisposable
     internal static string RussianVoice(string? voice) => voice is "aidar" or "baya" or "kseniya" or "eugene" or "denis" ? voice : "xenia";
     internal static string EnglishVoice(string? voice) => voice == "ryan" ? voice : "lessac";
 
-    internal static VoiceActivityDetector Detector()
+    internal static VoiceActivityDetector Detector(bool dictation = false)
     {
         var config = new VadModelConfig();
         config.SileroVad.Model = Path.Combine(VoicePackage.Root, VoicePackage.Vad);
-        config.SileroVad.MinSilenceDuration = 0.55f;
+        config.SileroVad.MinSilenceDuration = dictation ? 0.55f : 0.38f;
+        if (!dictation) config.SileroVad.MinSpeechDuration = 0.16f;
         config.SileroVad.MaxSpeechDuration = MaxSegmentSeconds;
         return new(config, 30);
     }
@@ -71,7 +80,7 @@ sealed class LocalVoice : IDisposable
         int length = (wav.Length - VoiceRecorder.WavHeaderBytes) / sizeof(short);
         ct.ThrowIfCancellationRequested();
         if (length <= rate * MaxSegmentSeconds) return Recognize(ReadSamples(0, length));
-        using var vad = Detector();
+        using var vad = Detector(dictation: true);
         var phrases = new List<string>();
         int previousEnd = 0;
         for (int at = 0; at < length; at += rate)

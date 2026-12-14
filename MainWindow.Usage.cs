@@ -107,7 +107,8 @@ public partial class MainWindow
     void AddRunTimeline()
     {
         if (AgentProgressManager.Last(_toolContext, _agent.ChatPath) is not { } run) return;
-        int calls = run.Operations.Count(step => step.Model != null);
+        var calls = run.Operations.Where(step => step.Model != null).ToArray();
+        long attempts = calls.Sum(step => step.Attempts);
         double seconds = (run.Ended - run.Started).TotalSeconds;
         var details = new StackPanel();
         foreach (var step in run.Operations.Where(step => step.Model != null || step.Step > run.Operations.Length - 36))
@@ -136,7 +137,9 @@ public partial class MainWindow
                 $" · вход {Tokens.Format(actual.PromptTokens)}, без кэша {Tokens.Format(Math.Max(0, actual.PromptTokens - actual.CachedTokens))}, кэш {Tokens.Format(actual.CachedTokens)}, выход {Tokens.Format(actual.CompletionTokens)}, рассуждение {Tokens.Format(actual.ReasoningTokens)}",
                 $" · input {Tokens.Format(actual.PromptTokens)}, uncached {Tokens.Format(Math.Max(0, actual.PromptTokens - actual.CachedTokens))}, cached {Tokens.Format(actual.CachedTokens)}, output {Tokens.Format(actual.CompletionTokens)}, reasoning {Tokens.Format(actual.ReasoningTokens)}") :
                 step.EstimatedInput > 0 ? Tr($" · вход ≈{Tokens.Format(step.EstimatedInput)}", $" · input ≈{Tokens.Format(step.EstimatedInput)}") : "";
-            var retries = step.Retries > 0 ? Tr($" · повторов {step.Retries}", $" · retries {step.Retries}") : "";
+            var retries = step.Attempts > 1 ? Tr($" · попыток {step.Attempts}", $" · attempts {step.Attempts}") : "";
+            if (step.FirstOutputMs is { } first)
+                duration += Tr($" · до начала ответа {first / 1000d:F1} с", $" · first output {first / 1000d:F1} s");
             var images = step.Images > 0 ? Tr($" · изображений {step.Images}", $" · images {step.Images}") : "";
             var model = step.Model != null ? " · " + (step.Input?.Provider ?? run.Provider) + " · " + ModelDisplayName(step.Model) : "";
             var line = Caption($"{step.Step}. {name}{model} · {status}{duration}{usage}{images}{retries}", 4);
@@ -181,8 +184,8 @@ public partial class MainWindow
                     $"Compaction cancelled: {reason}. The provider returned no usage data."), 0));
             }
         }
-        var title = Tr($"Последний запуск · запросов к моделям {calls} · повторов {run.Retries} · {seconds:F0} с",
-            $"Last run · {calls} model requests · {run.Retries} retries · {seconds:F0} s");
+        var title = Tr($"Последний запуск · шагов модели {calls.Length} · попыток {attempts} · {seconds:F0} с",
+            $"Last run · {calls.Length} model steps · {attempts} attempts · {seconds:F0} s");
         var view = new Expander { Header = title, Style = Theme.Style("ProgressSection"),
             Content = new ScrollViewer { MaxHeight = 240, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Content = details } };
         AutomationProperties.SetName(view, title);
@@ -412,9 +415,9 @@ public partial class MainWindow
             "", Tr("Продолжить", "Continue"));
         run.VoicePermission = permission;
         run.VoicePermissionAnnounced = false;
-        if (run.Extra == null && (_agent != agent || !ActiveChatWindow.IsVisible))
+        if (_agent != run.Owner || !ActiveChatWindow.IsVisible)
         {
-            try { await WaitForActiveChatAsync(agent, run.Cancellation.Token); }
+            try { await WaitForActiveChatAsync(run); }
             finally { run.VoicePermission = null; }
             return await CheckLimitsAsync(agent);
         }

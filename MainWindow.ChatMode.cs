@@ -66,11 +66,43 @@ public partial class MainWindow
         UpdateComposerPlacement();
     }
 
+    readonly Dictionary<string, ProjectWatcher> _projectWatchers = new(StringComparer.OrdinalIgnoreCase);
+    string? _gitFolder;
+
+    void ReleaseIdleWatchers()
+    {
+        foreach (var (folder, watcher) in _projectWatchers.ToArray())
+        {
+            if (_agent.WorkMode && watcher == _toolContext.ProjectWatcher ||
+                _runs.Keys.Any(agent => agent.WorkMode && agent.Context.ProjectWatcher == watcher)) continue;
+            _projectWatchers.Remove(folder);
+            watcher.ProgressChanged -= OnIndexProgressChanged;
+            watcher.Dispose();
+        }
+    }
+
     void UpdateProjectWatcher()
     {
         if (!_startupChatReady) return;
-        if (_agent.WorkMode) _toolContext.ProjectWatcher.Watch(_toolContext);
-        else _toolContext.ProjectWatcher.Dispose();
+        var folder = _agent.WorkMode ? Path.TrimEndingDirectorySeparator(_toolContext.WorkingDirectory) : null;
+        var gitFolder = _toolContext.SandboxRoot == null ? folder : null;
+        if (!string.Equals(_gitFolder, gitFolder, StringComparison.OrdinalIgnoreCase))
+        {
+            _gitFolder = gitFolder;
+            GitBranchButton.Visibility = Visibility.Collapsed;
+            _ = RefreshGitBranchAsync();
+        }
+        if (folder != null)
+        {
+            if (!_projectWatchers.TryGetValue(folder, out var watcher))
+            {
+                _projectWatchers[folder] = watcher = new();
+                watcher.ProgressChanged += OnIndexProgressChanged;
+            }
+            _toolContext.ProjectWatcher = watcher;
+            watcher.Watch(_toolContext);
+        }
+        ReleaseIdleWatchers();
     }
 
     void ComposerPanel_SizeChanged(object sender, SizeChangedEventArgs e)

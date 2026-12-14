@@ -1,7 +1,7 @@
 namespace SharpAgent.Core;
 
 enum VoiceCue { Waiting, Retry, Unavailable, Error }
-enum VoiceQuestion { None, Task, Plan, Step, RunningCommand, LastCommand }
+enum VoiceQuestion { None, Task, Plan, Step, RunningCommand, LastCommand, Workers, Queue, Result }
 
 sealed class VoiceScript
 {

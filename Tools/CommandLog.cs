@@ -80,6 +80,22 @@ public static partial class CommandLog
             : first.StartsWith(TimeoutPrefix, StringComparison.Ordinal) ? "таймаут" : null;
     }
 
+    internal static string[]? BatchResults(string output, int count)
+    {
+        var parts = Regex.Split(output, @"(?:\r?\n){1,2}Команда ([1-6])\r?\n(?=" + ExitPrefix + "|" + TimeoutPrefix + ")");
+        if (parts.Length != 1 + count * 2 || parts[0] is not (ExitPrefix + "0" or ExitPrefix + "1")) return null;
+        var results = new string[count];
+        for (int i = 0; i < count; i++)
+        {
+            if (parts[2 * i + 1] != (i + 1).ToString()) return null;
+            results[i] = parts[2 * i + 2];
+        }
+        return (parts[0] == ExitPrefix + "1") == results.Any(ToolRegistry.CommandFailed) ? results : null;
+    }
+
+    internal static string WithoutIds(string output) =>
+        Regex.Replace(output, @"(?m)^Журнал: \d{6}-\d{6}-[0-9a-f]{4}[^\n]*\n", "");
+
     public static string? IdOf(string output)
     {
         var lines = output.Split('\n', 3);

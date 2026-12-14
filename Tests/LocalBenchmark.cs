@@ -13,7 +13,7 @@ static class LocalBenchmark
         int Compactions, decimal? CostUsd, long RepeatedPrevious, long PeakRepeated);
     sealed record Step(string Name, JsonObject Arguments);
     sealed record Case(string Name, string Request, Step[] Steps, Func<string, AgentRunner, bool> Verify,
-        bool Work = true, bool Resume = false, bool Seed = false);
+        bool Resume = false, bool Seed = false);
 
     internal static async Task RunAsync(string root, string output)
     {
@@ -59,7 +59,6 @@ static class LocalBenchmark
             };
             int actions = 0;
             agent.ToolCallStarted += _ => actions++;
-            await agent.SetWorkModeAsync(scenario.Work);
             using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(3));
             var timer = Stopwatch.StartNew();
             string? error = null;
@@ -76,7 +75,7 @@ static class LocalBenchmark
                             string.Concat(Enumerable.Repeat("Existing fixture code was reviewed and the current public names are retained. ", 27)) });
                     }
                     var path = store.NewPath();
-                    await history.SaveAsync(path, model, null, scenario.Work);
+                    await history.SaveAsync(path, model, null, true);
                     await agent.OpenAsync(path);
                 }
                 string request = scenario.Request + (live && scenario.Name is "05-compile" or "06-tests" ?
@@ -135,10 +134,10 @@ static class LocalBenchmark
             (path, _) => new[] { "Code.cs", "Caller.cs" }.All(name => File.ReadAllText(Path.Combine(path, name)).Contains("=> 2;"))),
         new("05-compile", "Run dotnet build, fix the missing terminator in Program.cs and run the build again.",
             [Command("dotnet build --nologo"), Edit("Program.cs", "return 0\n", "return 0;\n"), Command("dotnet build --nologo")],
-            (_, agent) => ExitCodes(agent) is [false, true], Work: false),
-        new("06-tests", "Run dotnet run on the fixture tests, fix the expected value in Program.cs and run the tests again.",
+            (_, agent) => ExitCodes(agent) is [false, true]),
+        new("06-tests", "Run dotnet run --project Check.csproj on the console fixture, fix the expected value in Program.cs and repeat the same command.",
             [Command("dotnet run --project Check.csproj"), Edit("Program.cs", "return 1;", "return 0;"), Command("dotnet run --project Check.csproj")],
-            (_, agent) => ExitCodes(agent) is [false, true], Work: false),
+            (_, agent) => ExitCodes(agent) is [false, true]),
         new("07-pdf", "read document \"sample.pdf\"", [new("local_research", new() { ["action"] = "inspect", ["path"] = "sample.pdf" })],
             (_, agent) => Saw(agent, "PdfBenchmark")),
         new("08-documents", "search documents for \"DocBenchmark\"", [new("local_research", new() { ["action"] = "index" }),
